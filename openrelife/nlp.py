@@ -1,5 +1,4 @@
 import numpy as np
-from sentence_transformers import SentenceTransformer
 import logging
 import sys
 from pathlib import Path
@@ -28,6 +27,8 @@ def get_model():
     global _model_cache
     if _model_cache is None:
         try:
+            # Keep archive viewing and keyword search independent of PyTorch DLLs.
+            from sentence_transformers import SentenceTransformer
             logger.info(f"Loading SentenceTransformer model '{MODEL_NAME}'...")
             # On macOS, variable text shapes accumulate persistent MPS graphs.
             # This small model uses CPU inference to keep long-running workers

@@ -9,7 +9,7 @@ def test_macos_embedding_model_avoids_persistent_mps_graphs(monkeypatch):
 
     factory = Mock()
     monkeypatch.setattr(nlp, "_model_cache", None)
-    monkeypatch.setattr(nlp, "SentenceTransformer", factory)
+    monkeypatch.setitem(nlp.sys.modules, "sentence_transformers", Mock(SentenceTransformer=factory))
     monkeypatch.setattr(nlp.sys, "platform", "darwin")
     monkeypatch.setattr(nlp, "_cached_model_path", lambda: None)
     assert nlp.get_model() is factory.return_value
@@ -65,7 +65,7 @@ def test_cached_model_uses_snapshot_directory_before_hub(monkeypatch, tmp_path, 
     lookup = Mock(return_value=str(snapshot / "modules.json"))
     monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lookup)
     factory = Mock(side_effect=[OSError(), "model"] if incomplete else ["model"])
-    monkeypatch.setattr(nlp, "SentenceTransformer", factory)
+    monkeypatch.setitem(nlp.sys.modules, "sentence_transformers", Mock(SentenceTransformer=factory))
     monkeypatch.setattr(nlp, "_model_cache", None)
     monkeypatch.setattr(nlp.sys, "platform", "darwin")
     assert nlp.get_model() == "model"
@@ -74,3 +74,11 @@ def test_cached_model_uses_snapshot_directory_before_hub(monkeypatch, tmp_path, 
     if incomplete:
         expected.append(call(nlp.MODEL_NAME, device="cpu"))
     assert factory.call_args_list == expected
+
+
+def test_viewer_does_not_load_torch_at_import():
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-c",
+                    "import sys, openrelife.nlp; assert 'torch' not in sys.modules"], check=True)

@@ -2,6 +2,7 @@ import logging
 import logging.handlers
 import os
 import queue
+import sys as _sys
 import time
 import threading
 from typing import List, Tuple
@@ -97,6 +98,8 @@ def is_similar(
     img1: np.ndarray, img2: np.ndarray, similarity_threshold: float = 0.95
 ) -> bool:
     """Checks if two images are similar based on MSSIM."""
+    if img1.shape != img2.shape:
+        return False
     similarity: float = mean_structured_similarity_index(img1, img2)
     return similarity >= similarity_threshold
 
@@ -155,18 +158,22 @@ def _take_screenshots_mss() -> List[np.ndarray]:
     """Fallback screenshot capture using mss (cross-platform)."""
     screenshots: List[np.ndarray] = []
     with mss.mss() as sct:
-        monitor_indices = range(1, len(sct.monitors))
+        monitors = sct.monitors[1:]  # Skip the combined virtual desktop.
         if args.primary_monitor_only:
-            monitor_indices = [1]
-        for i in monitor_indices:
-            if i < len(sct.monitors):
-                sct_img = sct.grab(sct.monitors[i])
-                screenshot = np.array(sct_img)[:, :, [2, 1, 0]]
-                screenshots.append(screenshot)
+            if _sys.platform == "win32":
+                # Windows anchors the primary display at the virtual desktop origin.
+                monitors = [m for m in monitors if m["left"] == 0 and m["top"] == 0]
+                if len(monitors) != 1:
+                    _logger.warning("Cannot identify a unique primary display, skipping capture")
+                    return []
+            else:
+                monitors = monitors[:1]
+        for monitor in monitors:
+            sct_img = sct.grab(monitor)
+            screenshot = np.array(sct_img)[:, :, [2, 1, 0]]
+            screenshots.append(screenshot)
     return screenshots
 
-
-import sys as _sys
 
 def take_screenshots() -> List[np.ndarray]:
     """Takes screenshots of all connected monitors.
@@ -176,10 +183,6 @@ def take_screenshots() -> List[np.ndarray]:
     if _sys.platform == "darwin":
         return _take_screenshots_macos()
     return _take_screenshots_mss()
-
-    return screenshots
-
-
 
 # Global flag to control recording pause state
 is_recording_paused = False
@@ -336,10 +339,21 @@ def record_screenshots_thread():
                 continue
             disk_warned = False
             screenshots = take_screenshots()
+            # Timestamp the batch when acquisition finishes. Reserve one
+            # microsecond per display so slow WebP/DB writes cannot skew
+            # later frames and a coarse clock cannot give them the same ID.
+            captured_us = time.time_ns() // 1000
             active_app_name = get_active_app_name() or "Unknown App"
             active_window_title = get_active_window_title() or "Unknown Title"
             with _viewer_lock:
                 invalidated = viewer_open or _viewer_generation != capture_generation
+            # A private window or the lock screen may have appeared during MSS.grab.
+            if _sys.platform == "win32" and (
+                not is_user_active() or (skip_incognito_recording and is_browser_incognito())
+            ):
+                last_thumbs = None
+                time.sleep(1)
+                continue
             if invalidated or is_self_capture(active_app_name, active_window_title):
                 _logger.debug("Discarding capture overlapping the viewer presentation")
                 last_thumbs = None
@@ -367,11 +381,11 @@ def record_screenshots_thread():
                         image = image.resize((int(width * 0.8), int(height * 0.8)), Image.LANCZOS)
                         save_kwargs = {'lossless': False, 'quality': 80}
 
-                    timestamp = int(time.time() * 1000000)
+                    timestamp = captured_us + i
                     filename = f"{timestamp}.webp"
                     # Final barrier also covers image processing and multiple displays.
                     with _viewer_lock:
-                        if viewer_open or _viewer_generation != capture_generation:
+                        if is_recording_paused or viewer_open or _viewer_generation != capture_generation:
                             last_thumbs = None
                             break
                         image.save(
@@ -477,6 +491,36 @@ def _get_battery_level() -> int:
     except Exception:
         pass
     return 100
+
+
+def _ocr_worker_timeout(frame_count):
+    # Each spawn pays for native imports and model initialization. A cold
+    # Windows CPU run can exceed five minutes even for a single frame.
+    startup_floor = 600 if _sys.platform == "win32" else 120
+    return max(startup_floor, frame_count * 10)
+
+
+def ocr_for_viewer(ts, use_apple_vision=False):
+    """Keep automatic timeline OCR out of the Windows server process."""
+    if get_ocr_compute_mode() == "disabled":
+        raise OcrSafetyError("Text recognition is disabled in settings.")
+    if _sys.platform != "win32":
+        return ocr_one_frame(ts, use_apple_vision)
+
+    from openrelife.database import get_entry_by_timestamp
+    if not os.path.isfile(os.path.join(screenshots_path, f"{ts}.webp")):
+        return None
+    # Reuse the background worker's timeout, failure counter and exclusive lock.
+    # A native inference crash must not take down the viewer or mark a frame done.
+    hung, code = _run_ocr_subprocess([ts], 2, False, timeout=_ocr_worker_timeout(1))
+    if hung or code != 0:
+        raise OcrSafetyError("Text recognition worker failed. The frame remains pending.")
+    entry = get_entry_by_timestamp(ts)
+    if entry is None:
+        return None
+    if entry.text is None:
+        raise OcrSafetyError("The worker returned no result. The frame remains pending.")
+    return entry.text, entry.words_coords
 
 
 def ocr_one_frame(ts, use_apple_vision=False, *, retry=False):
@@ -719,8 +763,7 @@ def ocr_worker_thread():
         batch, threads, cooldown_mult = _next_ocr_batch()
 
         # Process batch in a subprocess — all memory freed on exit
-        # Timeout: 10s per frame max, kill if hung
-        batch_timeout = max(120, len(batch) * 10)
+        batch_timeout = _ocr_worker_timeout(len(batch))
         use_av = get_use_apple_vision()  # snapshot at batch start; setting changes apply to the next batch
         engine = "vision" if use_av else "doctr"
         _logger.info(f"OCR subprocess starting: {len(batch)} frames, {threads} threads, engine={engine} (timeout={batch_timeout}s)")

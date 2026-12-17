@@ -1,0 +1,86 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+
+default:
+  interruptible: true
+  timeout: 30 minutes
+
+variables:
+  HF_HUB_OFFLINE: "1"
+  PYTHONUTF8: "1"
+  OPENRELIFE_LINUX_RUNNER_TAG: "saas-linux-small-amd64"
+  OPENRELIFE_WINDOWS_RUNNER_TAG: "saas-windows-medium-amd64"
+
+linux:
+  tags: ["$OPENRELIFE_LINUX_RUNNER_TAG"]
+  image: node:24.15.0-bookworm
+  script:
+    - |
+      case "$(uname -m)" in
+        x86_64) arch=amd64; digest=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 ;;
+        aarch64) arch=arm64; digest=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6 ;;
+        *) echo "Unsupported Linux architecture" >&2; exit 1 ;;
+      esac
+      curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_$arch.tar.gz" -o /tmp/actionlint.tar.gz
+      echo "$digest  /tmp/actionlint.tar.gz" | sha256sum --check
+    - tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+    - /tmp/actionlint .github/workflows/*.yml
+    - bash -n ci/sign-macos.sh
+    - apt-get update -qq && apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+    - node ci/test.cjs
+  artifacts:
+    when: always
+    reports:
+      junit: reports/pytest.xml
+    expire_in: 7 days
+
+.windows-preview:
+  timeout: 55 minutes
+  variables:
+    GIT_STRATEGY: clone
+    GIT_DEPTH: "1"
+    GCM_CREDENTIAL_STORE: "none"
+  artifacts:
+    name: "OpenReLife-windows-x64-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - electron-app/dist/OpenReLife-*-windows-x64.zip
+    reports:
+      junit: reports/pytest.xml
+    expire_in: 7 days
+
+windows:
+  extends: .windows-preview
+  rules:
+    - if: '$OPENRELIFE_WINDOWS_BRIDGE != "1"'
+  tags: ["$OPENRELIFE_WINDOWS_RUNNER_TAG"]
+  script:
+    - powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File ci/windows-build.ps1
+
+windows-remote:
+  extends: .windows-preview
+  rules:
+    - if: '$OPENRELIFE_WINDOWS_BRIDGE == "1"'
+  tags: [openrelife-windows-bridge]
+  script:
+    - /usr/local/bin/orl-windows build
+
+# Enable only for a namespace entitled to GitLab's hosted macOS runners.
+macos:
+  rules:
+    - if: '$OPENRELIFE_MACOS_CI == "1"'
+  tags: [saas-macos-medium-m1]
+  image: macos-26-xcode-26
+  script:
+    - node ci/test.cjs
+    - npm ci --prefix electron-app --ignore-scripts --no-audit --no-fund
+    - npm rebuild --prefix electron-app canvas
+    - node --test electron-app/tests/agents.test.cjs
+  artifacts:
+    when: always
+    reports:
+      junit: reports/pytest.xml
+    expire_in: 7 days

@@ -31,7 +31,7 @@ class RunContexts:
         path = self._path(run_id)
         if path.stat().st_size > self.MAX_BYTES:
             raise ValueError('Saved context exceeds its size limit')
-        record = json.loads(path.read_text())
+        record = json.loads(path.read_text(encoding='utf-8'))
         if record['run']['run_id'] != run_id or len(record['seen']) > self.MAX_DEPENDENCIES:
             raise ValueError('Invalid saved context')
         return record

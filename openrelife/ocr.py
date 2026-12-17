@@ -7,6 +7,7 @@ doctr is lazy-loaded: the predictor is constructed on first call. On systems
 where Vision works without errors, doctr is never instantiated.
 """
 import logging
+import sys
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -21,6 +22,9 @@ def _get_doctr_predictor():
     """Lazy-load the doctr OCR predictor. Cached after first call."""
     global _doctr_predictor
     if _doctr_predictor is None:
+        if sys.platform == "win32":
+            from openrelife.ocr_models import ensure_windows_models
+            ensure_windows_models()
         from doctr.models import ocr_predictor
         _doctr_predictor = ocr_predictor(
             pretrained=True,

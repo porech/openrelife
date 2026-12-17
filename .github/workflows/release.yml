@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch: # Signed rehearsal on main, no release
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.repository == 'porech/openrelife' && (github.event_name == 'push' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 ci/release.py
+      - if: github.event_name == 'push'
+        run: python3 ci/release.py --tag "$GITHUB_REF_NAME"
+
+  test:
+    # Without a protected signing environment, sign locally and publish
+    # the verified main CI payload manually. Never generate a new identity.
+    if: vars.OPENRELIFE_AUTOMATED_SIGNING == '1'
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  dmg:
+    needs: test
+    runs-on: macos-26
+    timeout-minutes: 40
+    environment: macos-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.15.0'
+          package-manager-cache: false
+      - run: npm ci --prefix electron-app --ignore-scripts --no-audit --no-fund
+      - run: node electron-app/scripts/download-uv.js darwin-arm64 darwin-x64
+      - name: Sign and verify both macOS architectures
+        env:
+          CODESIGN_P12_BASE64: ${{ secrets.CODESIGN_P12_BASE64 }}
+          CODESIGN_P12_PASSWORD: ${{ secrets.CODESIGN_P12_PASSWORD }}
+        run: bash ci/sign-macos.sh
+      - name: Exercise packaged backend in a disposable archive
+        run: node electron-app/tests/backend-smoke.cjs electron-app/dist/mac-arm64/OpenReLife.app/Contents/Resources electron-app/dist/mac-arm64/OpenReLife.app/Contents/MacOS/OpenReLife
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-dmgs
+          path: electron-app/dist/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    needs: dmg
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-dmgs
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+          path: release
+      - run: python3 ci/release.py --assets release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksums
+          path: release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push'
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-dmgs
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checksums
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+          path: release
+      - name: Publish the verified tag without replacing an earlier release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: release
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "OpenReLife $GITHUB_REF_NAME" \
+            --notes "Windows 11 x64 is an experimental unsigned ZIP. See the README for setup and limitations." \
+            ./*.dmg ./*.zip SHA256SUMS

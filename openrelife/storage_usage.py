@@ -50,6 +50,13 @@ class ScreenshotStorageUsage:
                         for entry in entries:
                             try:
                                 info = entry.stat(follow_symlinks=False)
+                                # DirEntry.stat omits inode/link counts on Windows.
+                                # Never descend through directory junctions.
+                                if os.name == 'nt':
+                                    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                                        continue
+                                    if stat.S_ISREG(info.st_mode):
+                                        info = os.stat(entry.path, follow_symlinks=False)
                                 if stat.S_ISDIR(info.st_mode):
                                     pending.append(Path(entry.path))
                                 elif stat.S_ISREG(info.st_mode) and Path(entry.name).suffix.lower() in ('.webp', '.png', '.jpg', '.jpeg', '.tiff', '.bmp'):

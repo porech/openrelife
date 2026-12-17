@@ -1,6 +1,6 @@
 [project]
 name = "openrelife"
-version = "1.1.22"
+version = "1.1.23"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,14 +18,15 @@ dependencies = [
     "h5py>=3.12.1",
     "rapidfuzz==3.9.3",
     "Pillow>=11.1.0",
-    "python-doctr @ git+https://github.com/koenvaneijk/doctr.git@af711bc04eb8876a7189923fb51ec44481ee18cd",
+    "python-doctr @ https://github.com/koenvaneijk/doctr/archive/af711bc04eb8876a7189923fb51ec44481ee18cd.zip",
+    "opencv-python-headless==4.11.0.86 ; sys_platform != 'darwin'",
     "requests>=2.31.0",
-    "pynput",
     "waitress",
     # Apple Vision OCR backend (macOS only). Kept in main deps so `uv sync` in the
     # bundle picks them up without needing --extra macos.
     "pyobjc-framework-Vision==10.3 ; sys_platform == 'darwin'",
     "pyobjc-framework-Quartz==10.3 ; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices==10.3 ; sys_platform == 'darwin'",
     "mcp>=1.28,<2",
 ]
 
@@ -39,9 +40,23 @@ allow-direct-references = true
 [dependency-groups]
 dev = [
     "pytest>=9.0.3",
+    "tzdata ; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
 windows = ["pywin32", "psutil"]
 macos = ["pyobjc==10.3"]
 linux = []
+
+[tool.uv]
+# docTR uses image operations only. Avoid loading desktop media DLLs on
+# Windows Server or requiring a graphical Linux installation. Both wheels
+# provide cv2 and must never be installed together.
+override-dependencies = [
+    "opencv-python>=4.5,<5 ; sys_platform == 'darwin'",
+    # MCP uses PyJWT's crypto extra only for its OAuth client extension.
+    # This application serves local stdio. Upstream cryptography no longer
+    # publishes macOS Intel wheels. Keep the extra on all other platforms.
+    "pyjwt>=2.10.1 ; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "pyjwt[crypto]>=2.10.1 ; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+]

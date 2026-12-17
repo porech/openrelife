@@ -56,9 +56,30 @@ The app is self-signed and not Apple-notarized. If macOS blocks the first launch
 use **System Settings → Privacy & Security → Open Anyway**.
 [Code-signing details](docs/CODESIGN.md).
 
+## Windows 11 x64 preview
+
+1. Download the **windows-x64.zip** file and **SHA256SUMS** from the same
+   [GitHub release](https://github.com/porech/openrelife/releases).
+   Compare the ZIP's SHA-256 with the manifest, for example with
+   `Get-FileHash .\OpenReLife-1.1.23-windows-x64.zip -Algorithm SHA256` in PowerShell.
+2. Extract the entire ZIP into a new folder. Keep the files together and run
+   **OpenReLife.exe** as a standard user. The first launch needs internet access
+   to prepare Python dependencies. OCR and semantic models may download later.
+3. Use **Ctrl+Shift+Space** or the tray icon to open the timeline. Use **Quit**
+   in the tray before replacing the application folder. Keep the archive in
+   your private Windows profile.
+
+The ZIP and app are unsigned. Windows may warn about an unknown publisher
+or block execution. Keep system protections enabled. The checksum verifies
+file integrity only. Local agent commands are disabled on Windows. The
+read-only MCP bridge is available to external clients.
+
+Install the [Visual C++ v14 x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe)
+if needed. Windows N/KN editions also need the Media Feature Pack.
+
 ## Everyday use
 
-- Open the timeline with **Cmd+Shift+Space** or the menu bar icon.
+- On macOS open the timeline with **Cmd+Shift+Space** or the menu bar icon.
 - Search your history or use **Ask AI** for questions.
 - Open settings with **Cmd+,**. Press **Esc** to close panels or hide the viewer.
 
@@ -66,7 +87,10 @@ The app continues recording in the background while the viewer is hidden.
 
 ## Build from source
 
-Install [uv](https://astral.sh/uv), Node.js and npm, then run:
+See [desktop checks and releases](docs/RELEASES.md) for the Windows
+x64 preview, isolated smoke tests and public release procedure.
+
+On macOS install [uv](https://astral.sh/uv), Node.js 24.15+ and npm, then run:
 
 ```sh
 git clone https://github.com/porech/openrelife.git

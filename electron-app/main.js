@@ -1,19 +1,26 @@
 const { app, BrowserWindow, globalShortcut, screen, Tray, Menu, nativeImage, Notification, dialog, systemPreferences, desktopCapturer, shell, ipcMain } = require('electron');
 const path = require('path');
-const { spawn, exec, execSync } = require('child_process');
+const { spawn } = require('child_process');
+const { runtimePaths, backendOptions, checkWindowsCaptureRuntime } = require('./runtime');
 const fs = require('fs');
 const crypto = require('crypto');
 const storageOverride = app.commandLine.getSwitchValue('storage-path');
+const smokeTest = app.commandLine.hasSwitch('smoke-test');
+if (smokeTest && (!storageOverride || !app.commandLine.hasSwitch('no-capture'))) {
+  throw new Error('Smoke tests require --storage-path and --no-capture');
+}
 const backendPythonOverride = app.commandLine.getSwitchValue('backend-python');
 if (storageOverride) {
   fs.mkdirSync(path.resolve(storageOverride), { recursive: true });
   app.setPath('userData', path.resolve(storageOverride));
 }
 const appControlToken = crypto.randomBytes(32).toString('base64url');
+let backendReady = false;
 const originalFetch = globalThis.fetch.bind(globalThis);
 function backendFetch(url, options = {}) {
   const headers = new Headers(options.headers || {});
   if (new URL(url).origin === new URL(openRecallUrl).origin) {
+    if (!backendReady) return Promise.reject(new Error('Backend is not listening yet'));
     headers.set('X-OpenReLife-Control', appControlToken);
   }
   return originalFetch(url, { ...options, headers });
@@ -49,29 +56,51 @@ ipcMain.handle('claim-search-introduction', (event) => {
 function resetPresentedViewer() {
   if (mainWindow?.isVisible() &&
       mainWindow.webContents.getURL() === `${openRecallUrl}/`) {
-    mainWindow.webContents.send('reset-ui', { presentation: true });
+    // A deep link should show its frame without the first-run search palette.
+    // Leave the introduction unclaimed until a normal presentation.
+    mainWindow.webContents.send('reset-ui', { presentation: !pendingFrameLink });
   }
 }
 
+function deliverFrameLink() {
+  if (!pendingFrameLink || !mainWindow?.isVisible() ||
+      mainWindow.webContents.getURL() !== openRecallUrl + '/' ||
+      mainWindow.webContents.isLoadingMainFrame()) return;
+  mainWindow.webContents.send('open-frame', pendingFrameLink);
+  pendingFrameLink = null;
+}
+
 function openFrameLink(url) {
-  try {
-    const target = new URL(url);
-    if (target.protocol !== 'openrelife:' || target.hostname !== 'frame' ||
-        target.username || target.password || !/^\/\d{10,17}$/.test(target.pathname) ||
-        !Number.isSafeInteger(Number(target.pathname.slice(1)))) return false;
-    pendingFrameLink = target.pathname.slice(1);
-    if (!app.isReady()) { windowShouldBeVisible = true; return true; }
-    showWindow();
-    if (mainWindow && mainWindow.webContents.getURL().startsWith(openRecallUrl) &&
-        !mainWindow.webContents.isLoadingMainFrame?.()) {
-      mainWindow.webContents.send('open-frame', pendingFrameLink);
-      pendingFrameLink = null;
-    }
-    return true;
-  } catch { return false; }
+  // Check the raw URL before any path normalization, including dot segments.
+  const match = typeof url === 'string' && /^openrelife:\/\/frame\/([1-9]\d{9,16})$/i.exec(url);
+  if (!match || !Number.isSafeInteger(Number(match[1]))) return false;
+  pendingFrameLink = match[1];
+  windowShouldBeVisible = true;
+  if (app.isReady() && backendReady) showWindow().then(deliverFrameLink);
+  return true;
 }
 app.on('open-url', (event, url) => { event.preventDefault(); openFrameLink(url); });
 
+// Electron scopes the lock to userData. A disposable store must never forward
+// a URL to the personal archive or register itself as the protocol handler.
+const windowsDesktop = process.platform === 'win32' && !smokeTest;
+const quitAccelerator = 'CommandOrControl+Q';
+const ownsInstance = !windowsDesktop || app.requestSingleInstanceLock();
+if (!ownsInstance) {
+  app.quit();
+} else if (windowsDesktop) {
+  const links = argv => argv.filter(arg => /^openrelife:/i.test(arg));
+  const initial = links(process.argv.slice(1));
+  if (initial.length === 1) openFrameLink(initial[0]);
+  app.on('second-instance', (_, argv) => {
+    const urls = links(argv.slice(1));
+    if (urls.length === 1) openFrameLink(urls[0]);
+    if (urls.length === 0) {
+      windowShouldBeVisible = true;
+      if (backendReady) showWindow();
+    }
+  });
+}
 
 // Set explicit app name for notifications
 if (process.platform === 'darwin') {
@@ -123,16 +152,33 @@ function loadApp(retryCount = 0) {
 
   if (retryCount === 0) console.log(`Attempting to connect to ${openRecallUrl}...`);
 
-  backendFetch(openRecallUrl)
-    .then(res => {
+  // Probe a small endpoint instead of rendering and abandoning the entire
+  // timeline before Chromium requests it again.
+  backendFetch(openRecallUrl + '/api/recording-status')
+    .then(async res => {
+      await res.body?.cancel();
       if (res.ok) {
         console.log('✅ Backend connected! Loading app...');
-        Promise.resolve(mainWindow.loadURL(openRecallUrl)).then(async () => {
-          if (windowShouldBeVisible) await showWindow();
-          if (pendingFrameLink && mainWindow) {
-            mainWindow.webContents.send('open-frame', pendingFrameLink);
-            pendingFrameLink = null;
+        return Promise.resolve(mainWindow.loadURL(openRecallUrl)).then(async () => {
+          if (smokeTest) {
+            const loaded = await mainWindow.webContents.executeJavaScript(
+              `(() => {
+                const slider = document.querySelector('#timelineSlider');
+                const image = document.querySelector('#screenshot');
+                const empty = document.querySelector('#emptyArchive');
+                return Boolean(slider && image && empty && document.querySelector('#searchInput') &&
+                  window.electronAPI && !document.querySelector('#timelineDate').textContent.includes('Invalid Date') &&
+                  (empty.hidden ? !image.hidden && image.hasAttribute('src') :
+                    image.hidden && !image.hasAttribute('src') && slider.disabled));
+              })()`);
+            if (loaded && !mainWindow.isVisible()) {
+              fs.writeFileSync(path.join(app.getPath('userData'), 'smoke-ok'), 'ready', { flag: 'wx' });
+            }
+            app.quit();
+            return;
           }
+          if (windowShouldBeVisible) await showWindow();
+          deliverFrameLink();
         });
       } else {
         throw new Error(`Status check failed: ${res.status} ${res.statusText}`);
@@ -157,7 +203,7 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: width,
     height: height,
-    show: false, // Wait for ready-to-show
+    show: false, // Wait for viewer load and capture protection
     frame: false,
     transparent: false,
     backgroundColor: '#000000',
@@ -168,13 +214,21 @@ function createWindow() {
       enableRemoteModule: false
     },
     skipTaskbar: true,
-    simpleFullscreen: true,
+    simpleFullscreen: !smokeTest && process.platform === 'darwin',
+    focusable: !smokeTest,
     icon: path.join(__dirname, 'app-icon.png')
   });
 
+  if (smokeTest) {
+    // Exercise local assets without relying on third-party stylesheets.
+    mainWindow.webContents.session.webRequest.onBeforeRequest(
+      { urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
+        callback({ cancel: new URL(details.url).origin !== new URL(openRecallUrl).origin });
+      });
+  }
   mainWindow.webContents.session.webRequest.onBeforeSendHeaders(
     { urls: ['http://127.0.0.1/*'] }, (details, callback) => {
-      if (new URL(details.url).origin === new URL(openRecallUrl).origin &&
+      if (backendReady && new URL(details.url).origin === new URL(openRecallUrl).origin &&
           details.webContentsId === mainWindow?.webContents.id) {
         details.requestHeaders['X-OpenReLife-Control'] = appControlToken;
       }
@@ -207,14 +261,19 @@ function createWindow() {
   console.log('Loading splash screen from:', loadingPath);
   mainWindow.loadFile(loadingPath);
   
-  // Start trying to connect to backend (it might be starting up)
-  loadApp();
+  if (backendReady) loadApp();
 
-  mainWindow.once('ready-to-show', () => {
-    console.log('✅ Window ready to show');
-    if (windowShouldBeVisible) showWindow();
-  });
+  // ready-to-show belongs to the splash page. Present the requested
+  // frame only once loadApp has loaded the viewer and its IPC listeners.
 
+  if (windowsDesktop) {
+    mainWindow.on('close', event => {
+      if (!app.isQuitting) {
+        event.preventDefault();
+        hideWindow();
+      }
+    });
+  }
   mainWindow.on('closed', () => {
     mainWindow = null;
     isHiding = false;
@@ -248,6 +307,7 @@ function setViewerOpen(open) {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ open, revision }), signal: AbortSignal.timeout(3000)
         });
+        await response.body?.cancel();
         if (!response.ok) throw new Error(`Viewer state HTTP ${response.status}`);
         return revision === viewerRevision;
       } catch (error) {
@@ -265,7 +325,9 @@ function setViewerOpen(open) {
 }
 
 async function showWindow() {
+  if (smokeTest) return;
   windowShouldBeVisible = true;
+  if (!backendReady) return;
   clearTimeout(hideTimer);
   isHiding = false;
   const revision = ++presentationRevision;
@@ -279,8 +341,12 @@ async function showWindow() {
   if (protectedCapture && windowShouldBeVisible && revision === presentationRevision && mainWindow === window) {
     // The backend has invalidated in-flight captures before any app UI is exposed.
     // Always fullscreen; missing permissions are shown via in-app chips
-    window.setSimpleFullScreen(true);
-    if (process.platform === 'darwin') window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    if (process.platform === 'darwin') {
+      window.setSimpleFullScreen(true);
+      window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    } else {
+      window.setFullScreen(true);
+    }
     window.show();
     window.focus();
     resetPresentedViewer();
@@ -304,9 +370,10 @@ function hideWindow() {
   if (mainWindow) {
     try {
         mainWindow.webContents.send('reset-ui');
-        // Only attempt to exit full screen if we are on macOS
         if (process.platform === 'darwin') {
             mainWindow.setSimpleFullScreen(false);
+        } else {
+            mainWindow.setFullScreen(false);
         }
     } catch (err) {
         console.error('Error during hideWindow:', err);
@@ -385,6 +452,8 @@ function handlePauseReminder(paused) {
   }
 }
 
+let shortcutRegistered = false;
+
 function updateTrayMenu() {
   if (!tray) return;
 
@@ -402,9 +471,9 @@ function updateTrayMenu() {
     },
     { type: 'separator' },
     { 
-      label: 'Show OpenReLife', 
+      label: shortcutRegistered ? 'Show OpenReLife' : 'Show OpenReLife (shortcut unavailable)',
       click: () => showWindow(),
-      accelerator: 'CommandOrControl+Shift+Space'
+      ...(shortcutRegistered ? { accelerator: 'CommandOrControl+Shift+Space' } : {})
     },
     { 
       label: 'Settings', 
@@ -431,7 +500,7 @@ function updateTrayMenu() {
         app.isQuitting = true;
         app.quit();
       },
-      accelerator: 'CommandOrControl+Q'
+      accelerator: quitAccelerator
     }
   ]);
   
@@ -451,10 +520,10 @@ function createTray() {
   const pausedIcon = nativeImage.createFromPath(pausedIconPath);
   
   trayIconNormal = icon.resize({ width: 22 });
-  trayIconNormal.setTemplateImage(true);
+  if (process.platform === 'darwin') trayIconNormal.setTemplateImage(true);
   
   trayIconPaused = pausedIcon.resize({ width: 22 });
-  trayIconPaused.setTemplateImage(true);
+  if (process.platform === 'darwin') trayIconPaused.setTemplateImage(true);
   
   tray = new Tray(trayIconNormal);
   updateTrayMenu();
@@ -464,50 +533,6 @@ function createTray() {
 
 let pythonProcess = null;
 let backendLogStream = null;
-
-function killProcessOnPort(port) {
-  return new Promise((resolve) => {
-    // Only verify on macOS/Linux/Unix
-    if (process.platform === 'win32') {
-        resolve();
-        return;
-    }
-
-    exec(`lsof -i :${port} -sTCP:LISTEN -t`, (err, stdout) => {
-      if (err || !stdout) {
-        // No process found or error (e.g. lsof not installed)
-        resolve();
-        return;
-      }
-      const pids = stdout.trim().split('\n');
-      console.log(`Found process(es) on port ${port}: ${pids.join(', ')}. Killing...`);
-      // Kill PIDs
-      exec(`kill -9 ${pids.join(' ')}`, (killErr) => {
-         if (killErr) console.error(`Failed to kill process on port ${port}:`, killErr);
-         else console.log(`Successfully killed process(es) on port ${port}`);
-         resolve();
-      });
-    });
-  });
-}
-
-// ... (other helper functions from before, if any, can be kept or redefined if needed)
-
-function getUvBinary() {
-    const isDev = !app.isPackaged;
-    // In dev, we look in local bin/ folder. In prod, it's in resources/bin/
-    const baseDir = isDev 
-        ? path.join(__dirname, '..', 'bin')
-        : path.join(process.resourcesPath, 'bin');
-    
-    let binaryName = 'uv-x64'; // Default to x64
-    if (process.arch === 'arm64') {
-        binaryName = 'uv-arm64';
-    }
-    
-    const binaryPath = path.join(baseDir, binaryName);
-    return binaryPath;
-}
 
 function getVenvPath() {
     // We want the venv to be in a writable location
@@ -524,7 +549,9 @@ function updateStatus(message) {
 
 async function setupVenv(projectRoot, logStream) {
     const venvPath = getVenvPath();
-    const uvBinary = getUvBinary();
+    const { uv: uvBinary, python: pythonPath, syncArgs } = runtimePaths(
+        app.isPackaged ? process.resourcesPath : __dirname, venvPath, process.platform, process.arch);
+    if (!fs.existsSync(uvBinary)) throw new Error('Missing bundled runtime: ' + uvBinary);
     
     // Wait for window to be ready to receive IPC messages
     await new Promise(r => setTimeout(r, 1000));
@@ -538,7 +565,6 @@ async function setupVenv(projectRoot, logStream) {
     }
 
     // Basic check if python exists in venv
-    const pythonPath = path.join(venvPath, 'bin', 'python');
     const venvExists = fs.existsSync(pythonPath);
     
     if (venvExists) {
@@ -567,7 +593,6 @@ async function setupVenv(projectRoot, logStream) {
             fs.mkdirSync(env.UV_CACHE_DIR, { recursive: true });
         }
 
-        try { fs.chmodSync(uvBinary, 0o755); } catch {}
 
         console.log(`Running: ${uvBinary} sync --frozen`);
         if (logStream) logStream.write(`Running uv sync --frozen...\n`);
@@ -575,7 +600,8 @@ async function setupVenv(projectRoot, logStream) {
         updateStatus('Installing dependencies...');
 
         await new Promise((resolve, reject) => {
-            const child = spawn(uvBinary, ['sync', '--frozen'], {
+            const child = spawn(uvBinary, syncArgs, {
+                windowsHide: true,
                 cwd: projectRoot,
                 env: env
             });
@@ -618,8 +644,8 @@ async function startBackend() {
   // Update port config before starting
   updateServerConfig();
   
-  // First, check if port is occupied and kill it
-  await killProcessOnPort(serverPort);
+  // Wait for our own child to bind. Never terminate another listener.
+  backendReady = false;
 
   const isDev = !app.isPackaged;
   // In prod, resourcesPath points to Contents/Resources where we copied openrelife and pyproject.toml
@@ -652,39 +678,39 @@ async function startBackend() {
   }
 
   // Determine python executable in the venv
-  const pythonExec = backendPythonOverride ? path.resolve(backendPythonOverride) : path.join(venvPath, 'bin', 'python');
+  const pythonExec = backendPythonOverride ? path.resolve(backendPythonOverride)
+    : runtimePaths(projectRoot, venvPath, process.platform, process.arch).python;
+  const options = backendOptions(venvPath, process.env, process.platform);
 
-  const env = { 
-    ...process.env, 
-    PYTHONUNBUFFERED: '1',
-    OPENRELIFE_CONTROL_FD: '3',
-    // Keep Python from modifying signed resources inside the application bundle.
-    PYTHONDONTWRITEBYTECODE: '1',
-    VIRTUAL_ENV: venvPath,
-    PATH: `${path.join(venvPath, 'bin')}:${process.env.PATH}`,
-    // Ensure we don't pick up other envs
-    PYTHONPATH: '' 
-  };
-  
   console.log('Spawning backend with python:', pythonExec);
 
   const backendArgs = ['-m', 'openrelife.app'];
   if (storageOverride) backendArgs.push('--storage-path', path.resolve(storageOverride));
   if (app.commandLine.hasSwitch('no-capture')) backendArgs.push('--no-capture');
+  if (app.commandLine.hasSwitch('primary-monitor-only')) backendArgs.push('--primary-monitor-only');
   pythonProcess = spawn(pythonExec, backendArgs, {
     cwd: projectRoot,
     shell: false,
-    env: env,
-    detached: false,
-    stdio: ['ignore', 'pipe', 'pipe', 'pipe']
-  });  
-  pythonProcess.stdio[3].end(appControlToken);
+    ...options
+  });
+  const control = pythonProcess.stdio[Number(options.env.OPENRELIFE_CONTROL_FD)];
+  control.on('error', error => console.error('Backend pipe failed:', error.message));
+  control.end(appControlToken);
   if (backendLogStream) {
      const timestamp = new Date().toISOString();
      backendLogStream.write(`\n--- New Session: ${timestamp} ---\n`);
   }
 
+  let startupOutput = '';
   pythonProcess.stdout.on('data', (data) => {
+    if (!backendReady) {
+      startupOutput = (startupOutput + data.toString()).slice(-4096);
+      if (/^OPENRELIFE_READY\r?$/m.test(startupOutput)) {
+        backendReady = true;
+        loadApp();
+        checkRecordingStatus();
+      }
+    }
     if (backendLogStream) backendLogStream.write(data);
     console.log(`Backend: ${data}`);
   });
@@ -702,6 +728,7 @@ async function startBackend() {
   pythonProcess.on('error', (err) => {
     console.error('Failed to spawn python process:', err);
     if (backendLogStream) backendLogStream.write(`Failed to spawn: ${err.message}\n`);
+    if (smokeTest) return app.exit(1);
     dialog.showErrorBox('Backend Error', `Failed to start backend: ${err.message}`);
   });
 
@@ -709,8 +736,13 @@ async function startBackend() {
     console.log(`Backend exited with code ${code}`);
     if (backendLogStream) backendLogStream.write(`Backend exited with code ${code}\n`);
     pythonProcess = null;
+    backendReady = false;
     
     // If exit was abnormal and not during quit
+    if (smokeTest && !app.isQuitting) {
+      if (!backendLogStream) return app.exit(1);
+      return backendLogStream.end(() => app.exit(1));
+    }
     if (code !== 0 && !app.isQuitting) {
         let errorDetails = `Code: ${code}`;
         try {
@@ -740,9 +772,14 @@ function stopBackend() {
   if (pythonProcess && pythonProcess.pid) {
     console.log('Stopping backend...');
     if (backendLogStream) backendLogStream.end();
+    backendLogStream = null;
 
     if (process.platform === 'win32') {
-        spawn("taskkill", ["/pid", pythonProcess.pid, '/f', '/t']);
+        // Wait for the process tree to exit before Electron quits.
+        const result = require('child_process').spawnSync(
+          path.join(process.env.SystemRoot, 'System32', 'taskkill.exe'),
+          ['/pid', String(pythonProcess.pid), '/f', '/t'], { windowsHide: true, timeout: 5000 });
+        if (result.status !== 0) pythonProcess.kill();
     } else {
         try {
             // Kill the entire process group if pid exists and is valid
@@ -766,10 +803,19 @@ function stopBackend() {
 }
 
 app.whenReady().then(async () => {
+  if (!ownsInstance) return;
   if (app.isPackaged && !storageOverride) app.setAsDefaultProtocolClient('openrelife');
+  if (windowsDesktop && app.isPackaged && !app.commandLine.hasSwitch('no-capture')) {
+    try {
+      checkWindowsCaptureRuntime(process.env.SystemRoot, fs.existsSync);
+    } catch (error) {
+      dialog.showErrorBox('Missing recording prerequisites', error.message);
+      return app.quit();
+    }
+  }
   // Hide dock immediately to avoid transition issues later
   // This helps prevent the app from losing focus when dock hides
-  app.dock.hide();
+  if (process.platform === 'darwin') app.dock.hide();
 
   // Create hidden window immediately (loads splash + starts backend polling)
   createWindow();
@@ -780,7 +826,7 @@ app.whenReady().then(async () => {
   }
 
   // Create tray icon right away so app can start in background
-  createTray();
+  if (!smokeTest) createTray();
 
   // Start backend server (this will take time on first run)
   try {
@@ -788,19 +834,28 @@ app.whenReady().then(async () => {
   } catch (err) {
       console.error('Failed to start backend:', err);
       updateStatus('Fatal Error: Failed to start backend.');
+      if (smokeTest) return app.exit(1);
       dialog.showErrorBox('Startup Error', `Failed to start application backend:\n${err.message}`);
       // Don't quit immediately so they can read it, but nothing else will happen
   }
 
+  // Accessibility is checked HERE (the main process = OpenReLife.app), not in
+  // the Python backend: the grant is bound to the app's identity, and
+  // AXIsProcessTrusted() from the backend's child process does not reflect it.
+  ipcMain.handle('is-accessibility-trusted', () => {
+    if (process.platform !== 'darwin') return true;
+    return systemPreferences.isTrustedAccessibilityClient(false); // false = no prompt
+  });
+
+  if (smokeTest) return;
+
   // Create Application Menu
   createMenu();
   
-  // Check initial recording status
-  checkRecordingStatus();
   
   // Register global shortcut: Cmd+Shift+Space
   // ...
-  const ret = globalShortcut.register('CommandOrControl+Shift+Space', () => {
+  shortcutRegistered = globalShortcut.register('CommandOrControl+Shift+Space', () => {
     // ...
     console.log('🎯 Hotkey pressed: Cmd+Shift+Space');
     if (mainWindow && mainWindow.isVisible()) {
@@ -816,7 +871,8 @@ app.whenReady().then(async () => {
   // ...
 
 
-  if (!ret) {
+  updateTrayMenu();
+  if (!shortcutRegistered) {
     console.error('❌ Failed to register global shortcut');
   }
 
@@ -831,14 +887,6 @@ app.whenReady().then(async () => {
   ipcMain.on('quit-app', () => {
     app.isQuitting = true;
     app.quit();
-  });
-
-  // Accessibility is checked HERE (the main process = OpenReLife.app), not in
-  // the Python backend: the grant is bound to the app's identity, and
-  // AXIsProcessTrusted() from the backend's child process does not reflect it.
-  ipcMain.handle('is-accessibility-trusted', () => {
-    if (process.platform !== 'darwin') return true;
-    return systemPreferences.isTrustedAccessibilityClient(false); // false = no prompt
   });
 
   console.log('='.repeat(50));
@@ -911,7 +959,11 @@ function createMenu() {
             accelerator: 'CmdOrCtrl+W',
             click: () => hideWindow()
         },
-        isMac ? { role: 'close' } : { role: 'quit' }
+        // A Windows tray accelerator alone does not bind the shortcut in the viewer.
+        isMac ? { role: 'close' } : {
+          role: 'quit',
+          ...(windowsDesktop ? { accelerator: quitAccelerator } : {})
+        }
       ]
     },
     // { role: 'editMenu' }

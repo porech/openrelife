@@ -458,7 +458,8 @@ def is_self_capture(active_app: str, active_title: str) -> bool:
     Uses an exact app-name match so an unrelated window merely titled "openrelife —
     …" (e.g. a workspace/tmux pane) is NOT mistaken for the app and still recorded.
     """
-    return (active_app or "") == "OpenReLife" or "OpenReLife" in (active_title or "")
+    return (active_app == "OpenReLife" or (active_app or "").casefold() == "openrelife.exe"
+            or "OpenReLife" in (active_title or ""))
 
 
 def is_user_active_osx() -> bool:
@@ -511,30 +512,64 @@ def is_user_active_osx() -> bool:
         return True
 
 
-def is_user_active_windows() -> bool:
-    """Checks if the user is active on Windows based on last input time.
+def _windows_session_unlocked() -> bool:
+    """Check the session itself. LockApp can appear on the Default desktop."""
+    import ctypes
+    import struct
 
-    Requires the pywin32 package. Considers the user active if the last input
-    was less than 5 seconds ago.
-
-    Returns:
-        True if the user is considered active, False otherwise. Returns True
-        if the check fails.
-    """
-    if win32api is None:
-        print("Warning: 'win32api' module not available, assuming user is active.")
-        return True
+    # WTSINFOEXW.Level followed by the 8-byte-aligned WTSINFOEX_LEVEL1_W
+    # union. Read only SessionId, SessionState and SessionFlags from its prefix.
+    prefix = struct.Struct("<I4xIIi")
+    wts = ctypes.WinDLL("wtsapi32.dll")
+    query = wts.WTSQuerySessionInformationW
+    query.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int,
+                      ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint32)]
+    query.restype = ctypes.c_int
+    free = wts.WTSFreeMemory
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = None
+    data = ctypes.c_void_p()
+    length = ctypes.c_uint32()
+    current_session, session_info_ex = 0xFFFFFFFF, 25
+    if not query(None, current_session, session_info_ex, ctypes.byref(data), ctypes.byref(length)):
+        return False
+    if not data.value:
+        return False
     try:
-        last_input_info = win32api.GetLastInputInfo()
-        # GetTickCount returns milliseconds since system start
-        current_time = win32api.GetTickCount()
-        idle_milliseconds = current_time - last_input_info
-        idle_seconds = idle_milliseconds / 1000.0
-        return idle_seconds < 5.0
-    except Exception as e:
-        print(f"An error occurred during Windows idle check: {e}")
-        # Fallback: assume the user is active
-        return True
+        if length.value < prefix.size:
+            return False
+        level, _, state, flags = prefix.unpack(ctypes.string_at(data, prefix.size))
+        # WTSActive and WTS_SESSIONSTATE_UNLOCK on supported Windows versions.
+        return level == 1 and state == 0 and flags == 1
+    finally:
+        free(data)
+
+
+def _windows_input_desktop_available() -> bool:
+    """Only capture on the ordinary interactive desktop, never Winlogon or UAC."""
+    if not _windows_session_unlocked():
+        return False
+    import win32con
+    import win32service
+
+    desktop = win32service.OpenInputDesktop(0, False, win32con.DESKTOP_READOBJECTS)
+    try:
+        name = win32service.GetUserObjectInformation(desktop, win32con.UOI_NAME)
+        return name.casefold() == "default" and bool(win32gui.GetForegroundWindow())
+    finally:
+        desktop.CloseDesktop()
+
+
+def is_user_active_windows() -> bool:
+    """Skip capture on missing APIs, a locked desktop or five seconds of inactivity."""
+    try:
+        if not _windows_input_desktop_available():
+            return False
+        # Both values are DWORDs. Account for wraparound after 49.7 days.
+        last_input = win32api.GetLastInputInfo()
+        return (win32api.GetTickCount() - last_input) % (1 << 32) < 5000
+    except Exception:
+        return False
 
 
 def is_user_active_linux() -> bool:
@@ -577,8 +612,7 @@ def is_user_active() -> bool:
     Implementation varies by platform.
 
     Returns:
-        True if the user is considered active, False otherwise. Returns True
-        if the check is not implemented or fails.
+        True for recent input. Windows returns False on API failure.
     """
     if sys.platform == "win32":
         return is_user_active_windows()
@@ -707,10 +741,51 @@ def _get_all_visible_browser_windows_osx() -> list:
     return result
 
 
+# Windows browsers can put a localized marker before the application name
+# instead of using a trailing parenthesized suffix.
+_WINDOWS_PRIVATE_MARKER = re.compile(
+    r"\b(?:inprivate|incognito|inkognito|private browsing|private window|"
+    r"navigazione anonima|navigazione privata|navigation privee|"
+    r"navegacion privada|navegacao privada|privates fenster)\b"
+)
+
+
+def _windows_browser_capture_blocked() -> bool:
+    """Check all visible top-level windows. Treat unknown visibility as unsafe."""
+    blocked = False
+
+    def inspect(hwnd, _):
+        nonlocal blocked
+        if blocked:
+            return True
+        try:
+            if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+                return True
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if not pid:
+                blocked = True
+                return True
+            owner = psutil.Process(pid).name().casefold()
+            if owner in BROWSER_APP_NAMES:
+                title = win32gui.GetWindowText(hwnd).strip()
+                blocked = (not title or _is_incognito_title(title)
+                           or bool(_WINDOWS_PRIVATE_MARKER.search(_normalize_text(title))))
+        except Exception:
+            # Includes elevated processes, disappearing windows and unavailable modules.
+            blocked = True
+        return True
+
+    try:
+        win32gui.EnumWindows(inspect, None)
+    except Exception:
+        return True
+    return blocked
+
+
 def is_browser_incognito() -> bool:
     """Checks if ANY visible browser window is in incognito/private mode.
 
-    On macOS, enumerates ALL visible windows (not just focused) and checks
+    On macOS and Windows, enumerates all visible windows and checks
     if any browser window has an incognito indicator in its title.
 
     This prevents capturing screenshots when incognito windows are visible
@@ -729,15 +804,7 @@ def is_browser_incognito() -> bool:
             return False
 
         elif sys.platform == "win32":
-            # Windows: fall back to checking only active window for now
-            app_name = get_active_app_name()
-            if not app_name:
-                return False
-            app_name_lower = app_name.lower()
-            if not any(browser in app_name_lower for browser in BROWSER_APP_NAMES):
-                return False
-            title = get_active_window_title_windows()
-            return _is_incognito_title(title)
+            return _windows_browser_capture_blocked()
 
         elif sys.platform.startswith("linux"):
             # Linux: fall back to checking only active window for now

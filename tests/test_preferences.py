@@ -1,5 +1,6 @@
 """Preference patches must not mutate unrelated settings or apply invalid data."""
 import json
+import os
 from pathlib import Path
 import tomllib
 from unittest.mock import Mock
@@ -84,4 +85,5 @@ def test_ai_ocr_key_is_masked_and_invalid_edits_preserve_saved_key(preferences):
                  {'provider': 'gemini', 'api_key': '***'}]:
         assert client.post(endpoint, json=edit).status_code == 400
         assert (path.parent / 'ai_config.json').read_bytes() == saved
-    assert (path.parent / 'ai_config.json').stat().st_mode & 0o777 == 0o600
+    if os.name == 'posix':
+        assert (path.parent / 'ai_config.json').stat().st_mode & 0o777 == 0o600

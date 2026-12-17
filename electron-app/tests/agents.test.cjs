@@ -56,6 +56,7 @@ after(async () => {
   await stopBackend();
   if (log) log.end();
   const output = path.join(project, 'logs/agent-dom-test-location.json');
+  fs.mkdirSync(path.dirname(output), { recursive: true });
   fs.writeFileSync(output, JSON.stringify({ artifact_directory: root, native_visual_test: false }, null, 2));
 });
 
@@ -245,7 +246,7 @@ test('Document handles empty text, failed copying and a failed AI extraction wit
 
 test('Command+Comma opens settings from inputs, is advertised in search actions and preserves edits', async () => {
   const dom = await page({ loadPreferences:false }); const win = dom.window, doc = win.document;
-  assert.equal(doc.querySelector('#settingsPaletteAction kbd').textContent,'⌘,');
+  assert.equal(doc.querySelector('#settingsPaletteAction kbd').textContent,process.platform === 'darwin' ? '⌘,' : 'Ctrl+,');
   const shortcut = options => new win.KeyboardEvent('keydown',{key:',',code:'Comma',metaKey:true,bubbles:true,cancelable:true,...options});
   doc.getElementById('searchInput').focus();
   doc.getElementById('searchInput').dispatchEvent(shortcut({isComposing:true}));
@@ -298,6 +299,13 @@ test('Screenshot storage is real, bounded by its disk and available from the sid
 
 test('Dedicated permissions show current grants and use the Electron Accessibility authority', async () => {
   const dom=await page();const win=dom.window,doc=win.document;
+  if (process.platform !== 'darwin') {
+    assert.equal(doc.querySelector('[data-settings-section="permissions"]'), null);
+    await win.openSettings('permissions');
+    assert.equal(doc.querySelector('[data-settings-pane="general"]').hidden, false);
+    dom.window.close();connections.delete(dom);
+    return;
+  }
   const originalFetch=win.fetch,calls=[];let screen=false,hide=0;
   win.electronAPI={isAccessibilityTrusted:async()=>true,hideWindow:()=>{hide++;}};
   win.fetch=(url,options={})=>{
@@ -545,7 +553,7 @@ test('Ask AI locks the question while running and restores editing on Stop, comp
   const question = doc.getElementById('agentQuestion'), field = doc.getElementById('agentQuestionField');
   doc.getElementById('searchInput').focus();
   assert.ok(doc.getElementById('paletteActions').classList.contains('show'));
-  assert.equal(doc.querySelector('#agentPaletteAsk kbd').textContent, '⌘Enter');
+  assert.equal(doc.querySelector('#agentPaletteAsk kbd').textContent, process.platform === 'darwin' ? '⌘Enter' : 'Ctrl+Enter');
   doc.getElementById('agentPaletteAsk').click();
   await until(() => doc.getElementById('agentCommand').value.length > 0);
   assert.equal(doc.getElementById('agentPanel').hidden, false);

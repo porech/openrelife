@@ -27,21 +27,13 @@ if [ $? != 0 ]; then
     echo "❌ Failed to change directory to $SCRIPT_DIR"
     exit 1
 fi
-if [ -d .venv ]; then
-    echo "Removing old .venv..."
-    rm -rf .venv
-fi
-uv sync
+uv sync --locked --python 3.11
 
 # 3. Install Frontend Dependencies (Electron)
 echo ""
 echo "� Installing Electron Dependencies..."
 cd "$SCRIPT_DIR/electron-app"
-if [ ! -d "node_modules" ]; then
-    npm install
-else
-    echo "node_modules exists, skipping npm install (run manually if needed)"
-fi
+npm ci
 
 # 4. Build Application
 echo ""

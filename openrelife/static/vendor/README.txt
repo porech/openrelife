@@ -13,3 +13,11 @@ Licenses: Apache-2.0 OR MPL-2.0, preserved in dompurify-LICENSE
 Retrieved from the npm registry on 2026-10-29. Markdown output is sanitized
 with a formatting-only tag allowlist and screenshot-only link policy in
 agents.js before it is attached to the document.
+
+Bootstrap 4.5.2
+npm package bootstrap@4.5.2, dist/css/bootstrap.min.css copied unchanged
+MIT license preserved in bootstrap-LICENSE
+
+Bootstrap Icons 1.11.3
+npm package bootstrap-icons@1.11.3, font/bootstrap-icons.min.css and font/fonts/ copied unchanged
+MIT license preserved in bootstrap-icons-LICENSE

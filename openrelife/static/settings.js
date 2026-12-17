@@ -6,11 +6,11 @@
   const form = el('settingsForm');
   const fields = [...form.querySelectorAll('[data-app-setting]')];
   const descriptions = {
-    general: ['General', 'Make OpenReLife feel at home on your Mac.'],
+    general: ['General', 'Review keyboard shortcuts and recording preferences.'],
     capture: ['Capture', 'Choose how your screen history is recorded and processed.'],
     storage: ['Storage', 'Manage your archive and how long screenshots are kept.'],
     ai: ['AI & agents', 'Your agent, AI text recognition and MCP, in one place.'],
-    privacy: ['Privacy', 'Control what is captured and what can leave your Mac.'],
+    privacy: ['Privacy', 'Control what is captured and what can leave this device.'],
     permissions: ['Permissions', 'Manage the macOS access OpenReLife needs.'],
     advanced: ['Advanced', 'Local connection settings and troubleshooting.']
   };
@@ -71,6 +71,7 @@
   function updatePermissions(perms) {
     for (const [key,id] of [['screen','settingsPermissionScreen'],['accessibility','settingsPermissionAccessibility']]) {
       const value = perms[key], label = el(id);
+      if (!label) continue;
       label.textContent = value === true ? 'Granted' : value === false ? 'Not granted' : 'Unavailable';
       label.classList.toggle('is-granted',value === true); label.classList.toggle('is-missing',value === false);
     }
@@ -105,13 +106,14 @@
       const preset = el('agentPreset').value;
       el('settingsAgentAvailability').textContent = preset === 'custom'
         ? 'Custom command: executable lookup happens when the request starts.'
-        : `${preset === 'codex' ? 'Codex' : 'Claude'} CLI ${baseline.agent.available[preset] ? 'found on this Mac' : 'not found on the app command path'}.`;
+        : `${preset === 'codex' ? 'Codex' : 'Claude'} CLI ${baseline.agent.available[preset] ? 'found on this device' : 'not found on the app command path'}.`;
       el('settingsKeyStatus').textContent = el('aiProvider').value !== baseline.ai.provider
         ? 'Enter a key for the new provider.'
-        : baseline.ai.api_key ? 'A provider key is saved on this Mac.' : 'No provider key configured.';
+        : baseline.ai.api_key ? 'A provider key is saved on this device.' : 'No provider key configured.';
     }
   }
   function choose(section, ai) {
+    if (section === 'permissions' && !el('settingsPermissionScreen')) section = 'general';
     if (descriptions[section]) activeSection = section;
     if (['agent','ocr','mcp'].includes(ai)) activeAI = ai;
     const [title,description] = descriptions[activeSection];
@@ -195,7 +197,7 @@
       el('ocrEngineSection').hidden = !app.apple_vision_available;
       safety(app);
       el('settingsStoragePath').textContent = app.storage_path;
-      el('agentMcpCommand').textContent = agent.mcp_command.map(argument => JSON.stringify(argument)).join(' ');
+      el('agentMcpCommand').textContent = agent.mcp_shell_command;
       el('settingsVersion').textContent = `OpenReLife · ${app.version}`;
       const cleanup = app.cleanup || {};
       el('settingsCleanupStatus').textContent = cleanup.state === 'running' ? 'Retention cleanup is running.'

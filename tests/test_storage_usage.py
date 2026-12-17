@@ -1,6 +1,8 @@
 """Lazy accounting must stay off the request thread and inside the archive."""
 import os
 from pathlib import Path
+import stat
+import subprocess
 import threading
 import time
 from unittest.mock import Mock
@@ -8,6 +10,11 @@ from unittest.mock import Mock
 import pytest
 
 from openrelife.storage_usage import ScreenshotStorageUsage
+
+
+def allocated_bytes(path):
+    info = path.stat()
+    return info.st_size if os.name == 'nt' else info.st_blocks * 512
 
 
 def ready(service):
@@ -20,22 +27,56 @@ def ready(service):
     raise AssertionError('Background accounting did not complete')
 
 
-def test_accounting_counts_images_and_skips_links_and_other_files(tmp_path):
+def test_accounting_counts_images_and_skips_other_files(tmp_path):
     screenshots = tmp_path / 'screenshots'; screenshots.mkdir()
     first = screenshots / 'frame.webp'; first.write_bytes(b'x' * 1234)
     nested = screenshots / '2026'; nested.mkdir()
     second = nested / 'frame.png'; second.write_bytes(b'y' * 2345)
     (screenshots / 'notes.txt').write_bytes(b'n' * 4000)
-    outside = tmp_path / 'outside'; outside.mkdir(); (outside / 'private.webp').write_bytes(b'z' * 4000)
-    (screenshots / 'linked').symlink_to(outside, target_is_directory=True)
-    (screenshots / 'linked.webp').symlink_to(outside / 'private.webp')
     result = ready(ScreenshotStorageUsage(screenshots))
     assert result['state'] == 'ready'
     assert result['screenshot_count'] == 2
     assert result['logical_bytes'] == 1234 + 2345
-    assert result['screenshots_bytes'] == sum(p.stat().st_blocks * 512 for p in (first, second))
+    assert result['screenshots_bytes'] == sum(allocated_bytes(p) for p in (first, second))
     assert result['disk_total_bytes'] > 0
     assert 0 <= result['disk_free_bytes'] <= result['disk_total_bytes']
+
+
+def test_accounting_ignores_file_and_directory_symlinks(tmp_path, make_symlink):
+    screenshots = tmp_path / 'screenshots'
+    screenshots.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'private.webp').write_bytes(b'private')
+    make_symlink(screenshots / 'linked', outside, directory=True)
+    make_symlink(screenshots / 'linked.webp', outside / 'private.webp')
+    result = ready(ScreenshotStorageUsage(screenshots))
+    assert result['state'] == 'ready'
+    assert result['screenshot_count'] == result['logical_bytes'] == result['screenshots_bytes'] == 0
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows NTFS junction')
+def test_accounting_never_descends_into_windows_junction(tmp_path):
+    screenshots = tmp_path / 'screenshots'
+    screenshots.mkdir()
+    (screenshots / 'local.webp').write_bytes(b'local')
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'private.webp').write_bytes(b'private')
+    # A directory junction is a different reparse point from a symlink.
+    # It works under a standard account without Developer Mode.
+    subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/J', r'screenshots\linked', 'outside'],
+                   cwd=tmp_path, check=True)
+    junction = screenshots / 'linked'
+    try:
+        assert junction.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        result = ready(ScreenshotStorageUsage(screenshots))
+        assert result['state'] == 'ready'
+        assert result['screenshot_count'] == 1
+        assert result['logical_bytes'] == len(b'local')
+    finally:
+        junction.rmdir()
+    assert (outside / 'private.webp').read_bytes() == b'private'
 
 
 def test_hardlinks_do_not_double_count_allocated_blocks(tmp_path):
@@ -43,7 +84,7 @@ def test_hardlinks_do_not_double_count_allocated_blocks(tmp_path):
     os.link(first, tmp_path / 'second.webp')
     result = ready(ScreenshotStorageUsage(tmp_path))
     assert result['screenshot_count'] == 2
-    assert result['screenshots_bytes'] == first.stat().st_blocks * 512
+    assert result['screenshots_bytes'] == allocated_bytes(first)
 
 
 def test_requests_do_not_wait_for_or_duplicate_an_existing_scan(tmp_path, monkeypatch):

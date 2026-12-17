@@ -21,6 +21,7 @@
   const date = timestamp => new Date(Number(timestamp) / 1000).toLocaleString();
   function message(error) { el('agentState').textContent = error.message || error; }
 
+  const runnerBlocked = !!el('agentRunnerUnavailable');
   async function openPanel() {
     el('agentPanel').hidden = false;
     const selections = await loadSelections();
@@ -55,7 +56,7 @@
     el('agentQuestion').disabled = locked;
     el('agentQuestionField').classList.toggle('is-running', locked);
     el('agentQuestionField').setAttribute('aria-busy', String(locked));
-    el('agentStart').disabled = running;
+    el('agentStart').disabled = runnerBlocked || running;
     el('agentCancel').hidden = !running;
     el('agentCancel').disabled = stopping || !activeRun;
     el('agentCancel').textContent = stopping ? 'Stopping…' : 'Stop';
@@ -73,7 +74,7 @@
     }
   };
   async function start() {
-    if (busy) return;
+    if (runnerBlocked || busy) return;
     if (!el('agentQuestion').value.trim()) { message('Enter a question'); return; }
     const query = el('agentQuestion').value;
     if (timer) clearInterval(timer); timer = null;

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import shlex
 import time
 
 from flask import Flask
@@ -59,6 +60,34 @@ def tool(api, name, **arguments):
     if name == 'propose_deletion':
         return client.get('/api/agent/selections/' + result['selection_id'], headers=api[2]).get_json()
     return result
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+def test_mcp_settings_match_external_command(tmp_path, monkeypatch, platform):
+    from types import SimpleNamespace
+    from openrelife import agent
+
+    home = tmp_path / "L'archivio è qui"
+    home.mkdir()
+    python = str(home / "test python")
+    monkeypatch.setattr(agent, 'sys', SimpleNamespace(platform=platform, executable=python))
+    service = agent.AgentService(home, 'synthetic control')
+    service.publish_connection(12345)
+    settings = service.settings()
+    path = home / 'agent-connection.json'
+    published = json.loads(path.read_text())
+    command = settings['mcp_command']
+    assert command == published['mcp_command']
+    assert command[:3] == [python, '-I', '-B']
+    assert Path(command[3]).is_absolute() and Path(command[3]).is_file()
+    assert command[4:] == ['--connection', str(path.resolve())]
+    line = settings['mcp_shell_command']
+    assert published['read_token'] not in line
+    if platform == 'win32':
+        assert line.startswith("& '") and "L''archivio è qui" in line
+        assert line.endswith("agent-connection.json'")
+    else:
+        assert shlex.split(line) == command
 
 
 def test_scoped_agent_cannot_read_app_configuration_or_mutate(agent_api):
@@ -202,7 +231,7 @@ def test_trace_redacts_credentials_and_does_not_copy_images(agent_api):
 
 def test_gui_launch_path_discovers_user_cli(agent_api, monkeypatch):
     _, service, _, _, _, root = agent_api
-    command = root / '.local/bin/codex'; command.parent.mkdir(parents=True)
+    command = root / '.local/bin' / ('codex.exe' if os.name == 'nt' else 'codex'); command.parent.mkdir(parents=True)
     command.write_text('#!/bin/sh\nexit 0\n'); command.chmod(0o755)
     monkeypatch.setattr(Path, 'home', lambda: root)
     monkeypatch.setenv('PATH', '/usr/bin:/bin')
@@ -287,7 +316,8 @@ def test_contexts_are_private_redacted_and_conservatively_invalidate_incomplete_
     path = agent_api[5] / 'agent/contexts' / (run_id + '.json')
     encoded = path.read_text()
     assert service.control_token not in encoded and service.read_token not in encoded
-    assert path.stat().st_mode & 0o777 == 0o600
+    if os.name == 'posix':
+        assert path.stat().st_mode & 0o777 == 0o600
     saved = json.loads(encoded)
     assert len(saved['seen']) == 10000 and not saved['dependencies_complete']
     _, restarted = restart_api(agent_api)
@@ -314,3 +344,283 @@ def test_saved_context_count_age_and_unknown_cache_cleanup_are_bounded(agent_api
     database.delete_entries([stamp])
     assert not unknown.exists()
     assert restarted_client.get('/api/agent/selections', headers=control).status_code == 200
+
+
+def test_unsupported_runner_rejected_before_creating_a_run(agent_api, monkeypatch):
+    from types import SimpleNamespace
+    from openrelife import agent
+    client, service, control = agent_api[:3]
+    monkeypatch.setattr(agent, 'sys', SimpleNamespace(platform='win32', executable='python.exe'))
+    result = client.post('/api/agent/runs', json={'query': 'Synthetic query'}, headers=control)
+    assert result.status_code == 403
+    assert 'MCP' in result.get_json()['error']
+    assert not service.runs and not service.tokens
+    assert client.get('/api/agent/settings', headers=control).status_code == 200
+
+
+def test_timeline_explains_runner_availability(monkeypatch):
+    from openrelife import app as desktop
+    monkeypatch.setattr(desktop, 'get_timestamps', lambda: [])
+    monkeypatch.setattr(desktop, 'get_entries_metadata', lambda: [])
+    client = desktop.app.test_client()
+    monkeypatch.setattr(desktop.agent_service, 'runner_unavailable_reason', lambda: 'MCP only')
+    html = client.get('/').get_data(as_text=True)
+    assert 'role="note">MCP only' in html and 'id="agentStart" disabled' in html
+    monkeypatch.setattr(desktop.agent_service, 'runner_unavailable_reason', lambda: None)
+    assert 'id="agentStart">Ask' in client.get('/').get_data(as_text=True)
+
+
+def test_external_cancellation_is_scoped_recorded_and_persisted(agent_api):
+    client, _, control, agent, insert, _ = agent_api
+    stamp = 1_793_000_000_000_000
+    insert(stamp)
+    proposal = tool(agent_api, 'propose_deletion', frame_ids=[str(stamp)], reason='Review this frame')
+    run_id = proposal['run_id']
+    route = f'/api/agent/runs/{run_id}'
+    assert client.delete(route, headers=agent).status_code == 403
+    assert tool(agent_api, 'archive_status')['frames'] == 1
+
+    cancelled = client.delete(route, headers=control).get_json()
+    assert cancelled['state'] == 'cancelled'
+    assert cancelled['finished_at'] >= cancelled['started_at']
+    assert client.delete(route, headers=control).get_json()['finished_at'] == cancelled['finished_at']
+    assert [event['type'] for event in cancelled['events']].count('run_finished') == 1
+    request = {'tool': 'archive_status'}
+    assert client.post('/api/agent/tools', headers=agent, json=request).status_code == 403
+    other = agent | {'X-OpenReLife-Client': 'separate-client'}
+    assert client.post('/api/agent/tools', headers=other, json=request).get_json()['frames'] == 1
+
+    restarted, _ = restart_api(agent_api)
+    restored = restarted.get(route, headers=control).get_json()
+    assert restored['restored'] and restored['state'] == 'cancelled'
+    assert restored['finished_at'] == cancelled['finished_at']
+    assert restored['selections'] == [proposal['selection_id']]
+
+
+def test_trace_and_context_preserve_unicode_on_legacy_windows_locales(agent_api, monkeypatch):
+    _, _, control, _, insert, root = agent_api
+    stamp = 1_793_000_000_000_000
+    insert(stamp)
+    # Exercise the Windows text default even on agents that run in UTF-8 mode.
+    original = Path.open
+
+    def legacy_open(path, mode='r', buffering=-1, encoding=None, **kwargs):
+        if 'b' not in mode and encoding in (None, 'locale'):
+            encoding = 'cp1252'
+        return original(path, mode, buffering, encoding, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', legacy_open)
+    reason = 'Revisione città 日本語'
+    selection = tool(agent_api, 'propose_deletion', frame_ids=[str(stamp)], reason=reason)
+    run_id = selection['run_id']
+    trace = (root / 'agent/traces' / f'{run_id}.jsonl').read_text(encoding='utf-8')
+    assert reason in trace
+    restarted, _ = restart_api(agent_api)
+    restored = restarted.get(f'/api/agent/runs/{run_id}', headers=control).get_json()
+    assert any(e.get('arguments', {}).get('reason') == reason for e in restored['events'])
+
+
+def test_external_stdio_cancel_and_client_timeout_are_independent(agent_api):
+    """Use the advertised command from outside the archive, including its Windows launcher."""
+    import asyncio
+    import sys
+    import threading
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from werkzeug.serving import make_server
+
+    client, service, control, _, insert, root = agent_api
+    insert(1_793_000_000_000_000)
+    if sys.platform == 'win32':
+        import psutil
+
+    command = client.get('/api/agent/settings', headers=control).get_json()['mcp_command']
+    params = StdioServerParameters(command=command[0], args=command[1:], cwd=root.parent)
+    bridges = []
+
+    async def exercise(deadline):
+        async with stdio_client(params) as first, ClientSession(*first) as session:
+            await session.initialize()
+            status = await session.call_tool('archive_status', {})
+            run_id = status.structuredContent['run_id']
+            async with stdio_client(params) as second, ClientSession(*second) as other:
+                await other.initialize()
+                if sys.platform == 'win32':
+                    bridges.extend(p for p in psutil.Process().children(recursive=True)
+                                   if command[3] in p.cmdline())
+                    assert len(bridges) >= 2
+                stopped = client.delete(f'/api/agent/runs/{run_id}', headers=control)
+                assert stopped.get_json()['state'] == 'cancelled'
+                assert (await session.call_tool('archive_status', {})).isError
+                result = await other.call_tool('archive_status', {})
+                assert result.structuredContent['frames'] == 1
+                assert result.structuredContent['run_id'] != run_id
+                # Expire the client while its stdio connections are still live.
+                deadline.reschedule(asyncio.get_running_loop().time())
+                await asyncio.Event().wait()
+
+    async def check():
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(None) as deadline:
+                await exercise(deadline)
+        assert deadline.expired()
+
+    with make_server('127.0.0.1', 0, client.application) as server:
+        service.publish_connection(server.server_port)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            asyncio.run(asyncio.wait_for(check(), timeout=120))
+            if sys.platform == 'win32':
+                _, survivors = psutil.wait_procs(bridges, timeout=10)
+                assert not survivors
+            assert client.get('/api/agent/settings', headers=control).status_code == 200
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def test_cancel_during_read_withholds_the_pending_result(agent_api, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    client, service, control, agent, insert, _ = agent_api
+    insert(1_793_000_000_000_000)
+    run_id = tool(agent_api, 'archive_status')['run_id']
+    route = f'/api/agent/runs/{run_id}'
+    ready, release = Event(), Event()
+    find = service.archive.find_frames
+
+    def slow_read(**filters):
+        result = find(**filters)
+        ready.set()
+        assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(service.archive, 'find_frames', slow_read)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.application.test_client().post, '/api/agent/tools', headers=agent,
+                              json={'tool': 'find_frames', 'arguments': {'limit': 1}})
+        try:
+            assert ready.wait(10)
+            assert client.delete(route, headers=control).status_code == 200
+        finally:
+            release.set()
+        response = pending.result(timeout=10)
+    assert response.status_code == 403
+    assert 'frames' not in response.get_json()
+    summary = client.get(route, headers=control).get_json()
+    assert summary['events'][-1]['type'] == 'run_finished'
+    assert summary['evidence_frame_ids'] == []
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Native Windows AppContainer and Job Object')
+def test_windows_configured_runner_boundary(agent_api, monkeypatch, tmp_path_factory):
+    """Qualify the gated implementation through settings, run and cancel HTTP routes."""
+    import shutil
+    import subprocess
+    import sys
+    import threading
+    import zipfile
+
+    import psutil
+    from werkzeug.serving import make_server
+
+    client, service, control, _, insert, root = agent_api
+    insert(1_793_000_000_000_000)
+    image = root / 'screenshots' / '1793000000000000.webp'
+    original = image.read_bytes()
+    (root / 'canary.txt').write_text('unchanged')
+    (root / 'ai_config.json').write_text('{}')
+    monkeypatch.setenv('OPENRELIFE_TEST_SECRET', 'synthetic-private-value')
+    # Only the disposable interpreter and fixture get package read/execute
+    # access. Never change permissions on the installed runtime or archive.
+    runtime = tmp_path_factory.mktemp('Test CLI à')
+    base = Path(sys.base_prefix)
+    python = f'python{sys.version_info.major}{sys.version_info.minor}'
+    for name in ('python.exe', python + '.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'):
+        if (base / name).exists():
+            shutil.copyfile(base / name, runtime / name)
+    with zipfile.ZipFile(runtime / (python + '.zip'), 'w') as archive:
+        for directory in ('', 'encodings', 'collections', 'json', 're', 'urllib'):
+            for path in (base / 'Lib' / directory).glob('*.py'):
+                archive.write(path, path.relative_to(base / 'Lib'))
+    (runtime / (python + '._pth')).write_text(python + '.zip\n')
+    script = runtime / 'probe.py'
+    shutil.copyfile(Path(__file__).parent / 'fixtures' / 'windows_agent.py', script)
+    subprocess.run(['icacls', str(runtime), '/grant', '*S-1-15-2-1:(OI)(CI)RX', '/T'],
+                   check=True, stdout=subprocess.DEVNULL)
+    command = subprocess.list2cmdline([str(runtime / 'python.exe'), '-I', '-S', str(script), str(root)])
+
+    server = make_server('127.0.0.1', 0, client.application, threaded=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    service.publish_connection(server.server_port)
+    thread.start()
+    # Test-only admission for this synthetic app instance. No product switch.
+    assert service.runner_unavailable_reason()
+    monkeypatch.setattr(service, 'runner_unavailable_reason', lambda: None)
+    try:
+        for query, expected in [('mcp', 'completed'), ('cancel', 'cancelled'),
+                                ('timeout', 'timed_out'), ('exit', 'completed')]:
+            settings = {'command': command, 'preset': 'custom', 'timeout_seconds': 90 if query == 'mcp' else 10}
+            result = client.post('/api/agent/settings', headers=control, json=settings)
+            assert result.status_code == 200 and result.get_json()['command'] == command
+            started = client.post('/api/agent/runs', headers=control, json={'query': query})
+            assert started.status_code == 200, started.get_json()
+            run_id = started.get_json()['run_id']
+            url = '/api/agent/runs/' + run_id
+            trace = root / 'agent' / 'traces' / (run_id + '.jsonl')
+            child = None
+            started_at = time.monotonic()
+            deadline = time.monotonic() + 120
+            try:
+                while time.monotonic() < deadline:
+                    run = client.get(url, headers=control).get_json()
+                    if run['state'] not in ('running', 'starting'):
+                        break
+                    if not child and run['answer'].startswith('child '):
+                        child = psutil.Process(int(run['answer'].split()[1]))
+                        assert child.is_running()
+                        if query == 'cancel':
+                            duplicate = client.post('/api/agent/runs', headers=control, json={'query': 'second'})
+                            assert duplicate.status_code == 400
+                            assert client.delete(url, headers=control).status_code == 200
+                    time.sleep(.05)
+                assert run['state'] == expected, (run['error'], trace.read_text(encoding='utf-8')[-1800:])
+                if query == 'mcp':
+                    assert run['answer'] == 'frame 1793000000000000'
+                    assert run['evidence_frame_ids'] == ['1793000000000000']
+                    assert run['tool_calls'] == 1
+                else:
+                    assert child and not psutil.wait_procs([child], timeout=5)[1]
+                if query == 'timeout':
+                    assert time.monotonic() - started_at >= settings['timeout_seconds']
+                started_event = next(e for e in run['events'] if e['type'] == 'process_started')
+                assert started_event['isolation'] == 'AppContainer'
+                assert not psutil.pid_exists(started_event['pid'])
+                assert not psutil.pid_exists(started_event['bridge_pid'])
+                assert image.read_bytes() == original
+                assert (root / 'canary.txt').read_text() == 'unchanged'
+                assert not (root / 'unexpected.txt').exists()
+                events = trace.read_text(encoding='utf-8')
+                assert not any(secret in events for secret in (service.read_token, service.control_token,
+                                                               'synthetic-private-value'))
+            finally:
+                client.delete(url, headers=control)
+        # Reject scripts before starting a process. No shell fallback.
+        unsafe = subprocess.list2cmdline([str(script)])
+        result = client.post('/api/agent/settings', headers=control,
+                             json={'command': unsafe, 'preset': 'custom', 'timeout_seconds': 10})
+        assert result.status_code == 200
+        failed = client.post('/api/agent/runs', headers=control, json={'query': 'invalid command'}).get_json()
+        deadline = time.monotonic() + 10
+        while failed['state'] == 'starting' and time.monotonic() < deadline:
+            time.sleep(.05)
+            failed = client.get('/api/agent/runs/' + failed['run_id'], headers=control).get_json()
+        assert failed['state'] == 'failed'
+        assert not any(e['type'] == 'process_started' for e in failed['events'])
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

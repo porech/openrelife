@@ -126,7 +126,7 @@ app.whenReady().then(async()=>{
   await click('[data-settings-ai="ocr"]');
   if(await evaluate('document.getElementById("aiApiKey").type')!=='password')throw new Error('Key input is not private');
   await click('[data-settings-ai="mcp"]');
-  if(!(await evaluate('document.getElementById("agentMcpCommand").textContent')).includes('openrelife.mcp_server'))throw new Error('MCP command missing');
+  if(!(await evaluate('document.getElementById("agentMcpCommand").textContent')).includes('mcp_server.py'))throw new Error('MCP command missing');
   await click('[data-settings-ai="agent"]');
   await click('#agentCommand');await key('a',['meta']);await win.webContents.insertText('/bin/cat');
   await key('Left');await win.webContents.insertText('X');

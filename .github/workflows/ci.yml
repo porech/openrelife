@@ -1,0 +1,56 @@
+name: CI
+on:
+  push:
+    branches: [main, 'codex/windows-release-*']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      HF_HUB_OFFLINE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.15.0'
+          package-manager-cache: false
+      - name: Check Windows Server media dependencies
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./ci/windows-server.ps1
+      - run: node ci/test.cjs
+      - name: Run archive and agent DOM tests with the macOS sandbox
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          npm ci --prefix electron-app --ignore-scripts --no-audit --no-fund
+          npm rebuild --prefix electron-app canvas
+          node --test electron-app/tests/agents.test.cjs
+      - name: Smoke-test the unsigned Windows x64 package
+        if: runner.os == 'Windows'
+        run: |
+          npm ci --prefix electron-app --ignore-scripts --no-audit --no-fund
+          npm run build-win --prefix electron-app
+          node electron-app/tests/backend-smoke.cjs electron-app/dist/win-unpacked/resources electron-app/dist/win-unpacked/OpenReLife.exe
+
+      - name: Preserve the tested Windows ZIP for release verification
+        if: runner.os == 'Windows' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: electron-app/dist/OpenReLife-*-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

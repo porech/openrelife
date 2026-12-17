@@ -1,5 +1,6 @@
 from threading import Thread
 import os
+import sys
 import base64
 import io
 
@@ -30,7 +31,7 @@ from openrelife.screenshot import (
     set_ocr_compute_mode,
     get_use_apple_vision,
     set_use_apple_vision,
-    ocr_one_frame,
+    ocr_for_viewer,
     get_ocr_safety_status,
     reset_ocr_safety,
 )
@@ -103,8 +104,8 @@ base_template = """
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>OpenReLife</title>
   <!-- Bootstrap CSS -->
-  <link href="https://stackpath.bootstrapcdn.com/bootstrap/4.5.2/css/bootstrap.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css">
+  <link href="/assets/vendor/bootstrap.min.css" rel="stylesheet">
+  <link rel="stylesheet" href="/assets/vendor/bootstrap-icons.min.css">
   <style>
     * {
       overscroll-behavior-x: none;
@@ -434,10 +435,6 @@ base_template = """
 
 {% endblock %}
 
-  <!-- Bootstrap and jQuery JS -->
-  <script src="https://code.jquery.com/jquery-3.5.1.slim.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@popperjs/core@2.5.3/dist/umd/popper.min.js"></script>
-  <script src="https://stackpath.bootstrapcdn.com/bootstrap/4.5.2/js/bootstrap.min.js"></script>
   
 </body>
 </html>
@@ -489,8 +486,8 @@ def timeline_v2():
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>OpenReLife</title>
-  <link href="https://stackpath.bootstrapcdn.com/bootstrap/4.5.2/css/bootstrap.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css">
+  <link href="/assets/vendor/bootstrap.min.css" rel="stylesheet">
+  <link rel="stylesheet" href="/assets/vendor/bootstrap-icons.min.css">
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; overscroll-behavior-x: none; }
     body, html {
@@ -1282,10 +1279,10 @@ def timeline_v2():
     <div class="palette-actions" id="paletteActions">
       <div class="palette-section-label">Actions</div>
       <button type="button" class="palette-action" id="agentPaletteAsk" onmousedown="event.preventDefault()">
-        <i class="bi bi-stars" aria-hidden="true"></i><span>Ask AI</span><kbd class="agent-shortcut">⌘Enter</kbd>
+        <i class="bi bi-stars" aria-hidden="true"></i><span>Ask AI</span><kbd class="agent-shortcut">{{ shortcut }}Enter</kbd>
       </button>
       <button type="button" class="palette-action" id="settingsPaletteAction" aria-keyshortcuts="Meta+, Control+," onmousedown="event.preventDefault()" onclick="paletteAction('settings')">
-        <i class="bi bi-gear" aria-hidden="true"></i><span>Settings</span><kbd class="agent-shortcut">⌘,</kbd>
+        <i class="bi bi-gear" aria-hidden="true"></i><span>Settings</span><kbd class="agent-shortcut">{{ shortcut }},</kbd>
       </button>
       <div class="palette-action muted" onmousedown="event.preventDefault()" onclick="paletteAction('hide')">
         <i class="bi bi-window-dash"></i><span>Hide window</span>
@@ -1302,7 +1299,8 @@ def timeline_v2():
     <!-- Screenshot area -->
     <div class="screenshot-area" id="screenshotArea">
       <div class="screenshot-wrapper">
-        <img id="screenshot" src="/static/{{timestamps[0]}}.webp" alt="Screenshot">
+        <img id="screenshot" {% if timestamps %}src="/static/{{timestamps[0]}}.webp"{% else %}hidden{% endif %} alt="Screenshot">
+        <div id="emptyArchive" role="status" {% if timestamps %}hidden{% endif %}>No screenshots yet</div>
         <div class="text-overlay" id="textOverlay"></div>
       </div>
     </div>
@@ -1317,7 +1315,7 @@ def timeline_v2():
       <div class="timeline-pill" id="timelinePill">
         <div class="timeline-header">
           <div style="display: flex; align-items: center; justify-content: center; gap: 8px; white-space: nowrap;">
-            <div class="timeline-date" id="timelineDate">{{timestamps[0] | timestamp_to_human_readable}}</div>
+            <div class="timeline-date" id="timelineDate">{% if timestamps %}{{timestamps[0] | timestamp_to_human_readable}}{% else %}Empty archive{% endif %}</div>
             <div class="calendar-btn" onclick="toggleCalendar(event)" style="margin: 0;">
               <i class="bi bi-calendar-event"></i>
             </div>
@@ -1353,7 +1351,7 @@ def timeline_v2():
         </div>
         
         <input type="range" class="timeline-slider" id="timelineSlider" 
-               min="0" max="{{timestamps|length - 1}}" value="{{timestamps|length - 1}}">
+               min="0" {% if timestamps %}max="{{timestamps|length - 1}}" value="{{timestamps|length - 1}}"{% else %}disabled max="0" value="0"{% endif %}>
                
         <div class="delete-controls" id="deleteControls" style="display: none;">
            <button class="btn-delete-confirm" id="btnConfirmDelete" onclick="confirmDelete()">
@@ -1372,9 +1370,10 @@ def timeline_v2():
   <aside id="agentPanel" class="agent-panel" hidden>
     <div class="agent-header"><strong>Ask your history</strong><button type="button" id="agentClose" class="agent-icon-button" aria-label="Close agent panel" title="Close agent panel"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>
     <button type="button" id="agentConfigure" class="agent-configure">Configure AI &amp; agents <i class="bi bi-arrow-up-right" aria-hidden="true"></i></button>
+    {% if runner_reason %}<p id="agentRunnerUnavailable" role="note">{{ runner_reason }}</p>{% endif %}
     <label for="agentQuestion">Question</label>
     <div id="agentQuestionField" class="agent-question-field" aria-busy="false"><textarea id="agentQuestion" rows="4" placeholder="Find a meeting I attended last week"></textarea></div>
-    <div class="agent-actions"><button id="agentStart">Ask</button><button id="agentCancel" hidden>Stop</button><span id="agentState" role="status"></span></div>
+    <div class="agent-actions"><button id="agentStart"{% if runner_reason %} disabled aria-describedby="agentRunnerUnavailable"{% endif %}>Ask</button><button id="agentCancel" hidden>Stop</button><span id="agentState" role="status"></span></div>
     <div id="agentAnswer" class="agent-answer" aria-live="polite"></div>
     <div id="agentEvidence"></div><div id="agentSelections"></div>
     <details><summary>Execution trace</summary><pre id="agentTrace"></pre><a id="agentTraceDownload" hidden>Download trace</a></details>
@@ -1491,7 +1490,7 @@ def timeline_v2():
     }
 
     function enterDeleteMode() {
-      if (window.openrelifeAgentUI?.preview) return;
+      if (!timestamps.length || window.openrelifeAgentUI?.preview) return;
       isDeleteMode = true;
       document.getElementById('timelinePill').classList.add('delete-mode');
       document.getElementById('deleteControls').style.display = 'flex';
@@ -1556,17 +1555,18 @@ def timeline_v2():
 
     // Lightweight sync: fetches only new timestamps, entry data loaded on-demand
     let syncInterval = null;
-    let syncCursor = Date.now() * 1000; // microseconds — start from now
+    let syncCursor = timestamps[0] ?? 0; // Include frames saved while the page was loading.
     let syncIndicator = null;
 
     async function syncData() {
       if (window.openrelifeAgentUI?.preview) return;
       try {
-        const wasAtLatest = timestamps.length > 0 && parseInt(slider.value) === parseInt(slider.max);
-
-        const response = await fetch(`/api/sync?since=${syncCursor}`);
+        const cursor = syncCursor;
+        const response = await fetch(`/api/sync?since=${cursor}`);
         const data = await response.json();
-
+        // Focus and visibility events may start overlapping polls.
+        if (cursor !== syncCursor || window.openrelifeAgentUI?.preview) return;
+        const wasAtLatest = !timestamps.length || slider.value === slider.max;
         if (data.sync_cursor) syncCursor = data.sync_cursor;
 
         // /api/sync returns only newly captured timestamps (timestamp > cursor),
@@ -1578,6 +1578,7 @@ def timeline_v2():
           const newest = incoming.slice().reverse();  // oldest-first -> newest-first
           timestamps = [...newest, ...timestamps];
           slider.max = timestamps.length - 1;
+          slider.disabled = false;
           showSyncIndicator(newest.length);
 
           if (wasAtLatest) {
@@ -1634,6 +1635,9 @@ def timeline_v2():
     
     // Update display — single flow: show image immediately, fetch data on-demand
     async function updateDisplay(timestamp) {
+      if (!timestamp) return;
+      document.getElementById('emptyArchive').hidden = true;
+      screenshot.hidden = false;
       // Moving to a new frame cancels any pending on-demand OCR for the old one.
       clearTimeout(dwellTimer);
       // Image loads immediately (direct URL, no API needed)
@@ -1678,7 +1682,7 @@ def timeline_v2():
                       updateExtractedText();
 
                       // Not OCR'd yet (stub): if the user lingers ~1s here, OCR it now.
-                      if (!data.text) {
+                      if (data.text == null) {
                           clearTimeout(dwellTimer);
                           dwellTimer = setTimeout(() => ocrOnDwell(timestamp), 1000);
                       }
@@ -2729,12 +2733,16 @@ def timeline_v2():
       }
       renderPermChips(perms);
     }
+    {% if is_mac %}
     pollPermissions();
     setInterval(pollPermissions, 4000);
+    {% endif %}
   </script>
 </body>
 </html>
-    """, timestamps=all_timestamps, entries_dict=entries_dict)
+    """, timestamps=all_timestamps, entries_dict=entries_dict,
+        is_mac=sys.platform == "darwin", shortcut="⌘" if sys.platform == "darwin" else "Ctrl+",
+        runner_reason=agent_service.runner_unavailable_reason())
 
 
 @app.route("/api/entry/<int:timestamp>")
@@ -2760,16 +2768,16 @@ def api_get_entry(timestamp):
 def api_ocr_now(timestamp):
     """On-demand OCR for a single frame (dwell-triggered from the timeline).
 
-    Runs the local OCR engine (Apple Vision when enabled) inline, persists the
-    text + embedding so the frame becomes searchable, and returns the result.
+    Recognize a pending frame unless processing is disabled. Windows uses a
+    separate worker so the server can survive native inference failures.
     No-ops if the frame already has OCR text; 404 if the screenshot is gone.
     """
     entry = get_entry_by_timestamp(timestamp)
-    if entry and entry.text:
+    if entry and entry.text is not None:
         return jsonify({'success': True, 'already': True,
                         'text': entry.text, 'words_coords': entry.words_coords})
     try:
-        result = ocr_one_frame(timestamp, use_apple_vision=get_use_apple_vision())
+        result = ocr_for_viewer(timestamp, use_apple_vision=get_use_apple_vision())
     except OcrSafetyError as e:
         return jsonify({'success': False, 'error': str(e)}), 503
     except Exception as e:
@@ -4126,7 +4134,6 @@ def api_storage_usage():
 
 if __name__ == "__main__":
     import socket
-    import sys
     import json
     
     # 1. Load settings to get configured port
@@ -4142,16 +4149,18 @@ if __name__ == "__main__":
         except Exception as e:
             print(f"Error reading port config: {e}")
 
-    # 2. Check if port is already in use
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    port_in_use = sock.connect_ex(('127.0.0.1', configured_port)) == 0
-    sock.close()
-    
-    if port_in_use:
-        print(f"❌ Port {configured_port} is already in use. OpenReLife is already running.")
-        print("💡 Use the hotkey (Cmd+Shift+Space) to open the interface.")
-        sys.exit(1)
-    
+    # Reserve the actual listener before touching the archive. A connect probe
+    # would contact an unrelated service and race with the subsequent bind.
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if sys.platform != "win32":
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        listener.bind(("127.0.0.1", configured_port))
+        listener.listen()
+    except OSError as exc:
+        listener.close()
+        sys.exit(f"Cannot bind OpenReLife port {configured_port}: {exc}")
+
     create_db()
     load_settings()
     if not agent_service.control_token:
@@ -4160,8 +4169,8 @@ if __name__ == "__main__":
     agent_service.publish_connection(configured_port)
     retention_manager.start()
 
-    print(f"Appdata folder: {appdata_folder}")
-    print(f"🚀 Starting OpenReLife on port {configured_port} (Production Mode)...")
+    # Redirected Windows output may use a legacy code page.
+    print(f"Starting OpenReLife on port {configured_port} (Production Mode)...")
 
     # Warm the in-memory embedding index in the background (issue #11): the first
     # ~12s load happens off the request path; until it's ready, search falls back to
@@ -4182,5 +4191,8 @@ if __name__ == "__main__":
     # Use Waitress for production. 16 threads gives headroom so static file
     # serving (/static/*.webp for the timeline scrubber) doesn't queue behind
     # slower DB-bound endpoints (/api/sync, /api/entry/<ts>) during OCR bursts.
-    from waitress import serve
-    serve(app, host='127.0.0.1', port=configured_port, threads=16)
+    from waitress import create_server
+    server = create_server(app, sockets=[listener], threads=16)
+    # Electron waits for this child to bind before sending its private token.
+    print("OPENRELIFE_READY", flush=True)
+    server.run()

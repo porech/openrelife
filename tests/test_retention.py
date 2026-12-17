@@ -47,9 +47,6 @@ def test_expiration_boundary_legacy_orphans_and_fts(store, monkeypatch):
     add(store, orphan, row=False)
     add(store, db_only, image=False)
     (root / "screenshots" / "notes.webp").write_bytes(b"unrecognized")
-    outside = root / "outside.webp"
-    outside.write_bytes(b"keep")
-    (root / "screenshots" / f"{cutoff - 4}.webp").symlink_to(outside)
     monkeypatch.setattr(retention, "BATCH_SIZE", 2)
     notify = Mock(wraps=database._notify_deleted)
     monkeypatch.setattr(database, "_notify_deleted", notify)
@@ -63,8 +60,6 @@ def test_expiration_boundary_legacy_orphans_and_fts(store, monkeypatch):
     assert (root / "screenshots" / f"{recent}.webp").exists()
     assert not (root / "screenshots" / f"{orphan}.webp").exists()
     assert (root / "screenshots" / "notes.webp").exists()
-    assert outside.read_bytes() == b"keep"
-    assert (root / "screenshots" / f"{cutoff - 4}.webp").is_symlink()
     assert notify.call_count == 2
     with database._connect() as conn:
         assert conn.execute("SELECT count(*) FROM entries_fts WHERE entries_fts MATCH 'expiredneedle'").fetchone()[0] == 2
@@ -72,6 +67,21 @@ def test_expiration_boundary_legacy_orphans_and_fts(store, monkeypatch):
     again = manager.run_once(now=NOW)
     assert again["deleted_entries"] == again["deleted_files"] == 0
     assert manager.status()["state"] == "completed"
+
+
+def test_retention_preserves_expired_symlink_and_target(store, make_symlink):
+    root, manager = store
+    expired = (NOW - 91 * DAY) * 1_000_000
+    outside = root / "outside.webp"
+    outside.write_bytes(b"keep")
+    link = root / "screenshots" / f"{expired}.webp"
+    make_symlink(link, outside)
+
+    result = manager.run_once(now=NOW)
+    assert result["state"] == "completed"
+    assert result["deleted_files"] == 0
+    assert link.is_symlink()
+    assert outside.read_bytes() == b"keep"
 
 
 @pytest.mark.parametrize("policy", [-1, 0, -90, 1, 90.5, True, None, "invalid"])

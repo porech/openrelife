@@ -170,7 +170,7 @@ def test_on_demand_safety_pause_returns_503(monkeypatch):
     monkeypatch.setattr(module, "get_entry_by_timestamp", lambda ts: None)
     def blocked(*args, **kwargs):
         raise ocr_safety.OcrSafetyError("Paused for safety")
-    monkeypatch.setattr(module, "ocr_one_frame", blocked)
+    monkeypatch.setattr(module, "ocr_for_viewer", blocked)
     with module.app.test_client() as client:
         response = client.post('/api/ocr-now/123')
         assert response.status_code == 503
