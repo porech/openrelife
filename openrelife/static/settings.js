@@ -138,13 +138,54 @@
     previousPreset = baseline.agent.preset; commandDrafts = { [previousPreset]: baseline.agent.command };
     refresh();
   }
-  function safety(data) {
-    const guard = data || {}, lowDisk = guard.disk_free_bytes < guard.minimum_free_bytes;
-    el('ocrSafetyWarning').hidden = !guard.paused && !lowDisk;
-    el('ocrSafetyReason').textContent = lowDisk ? 'Text recognition is paused until at least 10 GiB of disk space is available.' : guard.reason || '';
-    el('ocrSafetyResume').hidden = !guard.paused;
+  function safety({ocr_safety: guard = {}, ocr_compute_mode: mode}) {
+    const lowDisk = guard.disk_free_bytes < guard.minimum_free_bytes;
+    const disabled = mode === 'disabled';
+    let label = '', reason = '';
+    if (disabled) {
+      label = 'Text recognition off';
+      reason = 'Disabled in Capture settings. Choose a processing mode and save to enable text recognition.';
+    } else if (guard.disk_unavailable) {
+      label = 'OCR paused · Storage unavailable';
+      reason = 'Text recognition will check for available disk space again automatically.';
+    } else if (lowDisk) {
+      label = 'OCR paused · Low disk space';
+      reason = 'Text recognition needs at least 10 GiB of free disk space.';
+    } else if (guard.paused) {
+      label = 'Text recognition paused';
+      reason = guard.reason;
+      if (guard.retry_at) {
+        const when = new Date(guard.retry_at * 1000);
+        const scheduled = when.getTime() > Date.now();
+        const time = when.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+        label = scheduled ? `OCR paused · Retry at ${time}` : 'OCR · Waiting for recovery';
+        reason = guard.last_failure?.includes('timeout=True')
+          ? 'The last text recognition worker timed out.' : guard.reason;
+        reason += scheduled ? ` Automatic retry at ${time}, subject to your power settings.`
+          : ' Automatic retry is due. Recognition resumes after a successful batch when power settings allow.';
+      }
+    }
+    if (el('ocrNoticeLabel').textContent !== label) el('ocrNoticeLabel').textContent = label;
+    el('ocrNoticeOpen').title = reason ? reason + ' Open Capture settings.' : '';
+    el('ocrNotice').hidden = !label;
+    el('ocrSafetyWarning').hidden = !label;
+    el('ocrSafetyReason').textContent = reason;
+    el('ocrSafetyResume').hidden = !guard.paused || disabled;
     el('ocrSafetyResume').disabled = lowDisk;
   }
+  let safetyRequest = 0;
+  async function refreshSafety() {
+    const request = ++safetyRequest;
+    try {
+      const data = await api('/api/settings/ocr-compute-mode');
+      if (request === safetyRequest) safety(data);
+    } catch { /* Keep the last warning until the backend reports recovery. */ }
+  }
+  el('ocrNoticeOpen').onclick = () => { hidePaletteActions(); open('capture'); };
+  refreshSafety();
+  window.addEventListener('focus', refreshSafety);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshSafety(); });
+  setInterval(() => { if (!document.hidden) refreshSafety(); }, 15000);
   function load() {
     if (loading) return loading;
     el('settingsFields').disabled = true; error(''); status('Loading settings…');
@@ -152,7 +193,7 @@
       baseline = { app: Object.fromEntries(fields.map(input => [input.dataset.appSetting,
         input.type === 'checkbox' ? !!app[input.dataset.appSetting] : String(app[input.dataset.appSetting])])), agent, ai };
       el('ocrEngineSection').hidden = !app.apple_vision_available;
-      safety(app.ocr_safety);
+      safety(app);
       el('settingsStoragePath').textContent = app.storage_path;
       el('agentMcpCommand').textContent = agent.mcp_command.map(argument => JSON.stringify(argument)).join(' ');
       el('settingsVersion').textContent = `OpenReLife · ${app.version}`;
@@ -214,6 +255,7 @@
       if (pending.app) {
         const result = await api('/api/settings',pending.app); restart = !!result.restart_required;
         Object.assign(baseline.app,pending.app); savedAny = true;
+        refreshSafety();
       }
       status(restart ? 'Saved · restart OpenReLife to apply the new port' : 'All changes saved');
     } catch (cause) {
@@ -251,7 +293,7 @@
     if (el('ocrComputeModeSelect').value === 'disabled') { error('Choose and save an enabled processing mode before resuming.'); return; }
     try {
       await api('/api/settings/ocr-compute-mode',{ocr_compute_mode:el('ocrComputeModeSelect').value});
-      const data = await api('/api/settings/ocr-compute-mode'); safety(data.ocr_safety); status('Text recognition resumed');
+      await refreshSafety(); status('Text recognition resumed');
     } catch (cause) { error(cause.message); }
   };
   document.addEventListener('keydown',event => {

@@ -11,6 +11,7 @@ def test_macos_embedding_model_avoids_persistent_mps_graphs(monkeypatch):
     monkeypatch.setattr(nlp, "_model_cache", None)
     monkeypatch.setattr(nlp, "SentenceTransformer", factory)
     monkeypatch.setattr(nlp.sys, "platform", "darwin")
+    monkeypatch.setattr(nlp, "_cached_model_path", lambda: None)
     assert nlp.get_model() is factory.return_value
     assert nlp.get_model() is factory.return_value
     factory.assert_called_once_with(nlp.MODEL_NAME, device="cpu")
@@ -52,3 +53,24 @@ def test_cosine_similarity_zero_vector():
     b = np.array([1, 0, 0])
     result = cosine_similarity(a, b)
     assert result == 0.0, "Expected 0.0 when either vector has zero magnitude (see cosine_similarity docstring)"
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_cached_model_uses_snapshot_directory_before_hub(monkeypatch, tmp_path, incomplete):
+    from unittest.mock import Mock, call
+    from openrelife import nlp
+    import huggingface_hub
+
+    snapshot = tmp_path / "snapshot"
+    lookup = Mock(return_value=str(snapshot / "modules.json"))
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lookup)
+    factory = Mock(side_effect=[OSError(), "model"] if incomplete else ["model"])
+    monkeypatch.setattr(nlp, "SentenceTransformer", factory)
+    monkeypatch.setattr(nlp, "_model_cache", None)
+    monkeypatch.setattr(nlp.sys, "platform", "darwin")
+    assert nlp.get_model() == "model"
+    lookup.assert_called_once_with("sentence-transformers/all-MiniLM-L6-v2", "modules.json")
+    expected = [call(str(snapshot), device="cpu", local_files_only=True)]
+    if incomplete:
+        expected.append(call(nlp.MODEL_NAME, device="cpu"))
+    assert factory.call_args_list == expected

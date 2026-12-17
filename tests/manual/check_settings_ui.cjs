@@ -30,6 +30,8 @@ app.whenReady().then(async()=>{
   execFileSync(python,['tests/manual/check_agents_public.py','--prepare-only','--output',path.join(output,'fixture')],{cwd:project});
   const archive=path.join(output,'fixture/archive');
   const settings=JSON.parse(fs.readFileSync(path.join(archive,'settings.json')));
+  const safetyPath=path.join(archive,'ocr-safety.json');
+  fs.writeFileSync(safetyPath,JSON.stringify({paused:true,consecutive_failures:2,updated_at:Date.now()/1000,last_failure:'timeout=True, exitcode=-9'}));
   const base=`http://127.0.0.1:${settings.server_port}`;
   report.backend_command=[python,'-m','openrelife.app','--storage-path',archive,'--no-capture'];
   backend=spawn(python,report.backend_command.slice(1),{cwd:project,env:{...process.env,OPENRELIFE_CONTROL_FD:'3',PYTHONDONTWRITEBYTECODE:'1'},stdio:['ignore','pipe','pipe','pipe']});
@@ -72,6 +74,19 @@ app.whenReady().then(async()=>{
   await click('#settingsPaletteAction');await until(()=>evaluate('!document.getElementById("settingsModalOverlay").hidden'));
   await key('Escape');
   report.checks.push({command_comma_from_search:true,settings_search_action:true});
+  await until(()=>evaluate('!document.getElementById("ocrNotice").hidden'));
+  await key('Escape');
+  await click('#ocrNoticeOpen');
+  await until(()=>evaluate('!document.getElementById("settingsModalOverlay").hidden && !document.getElementById("settingsFields").disabled'));
+  if(!await evaluate('!document.querySelector("[data-settings-pane=capture]").hidden && document.getElementById("ocrSafetyReason").textContent.includes("timed out")'))throw new Error('Missing OCR recovery details');
+  await key('Escape');
+  await pause(250);
+  fs.writeFileSync(path.join(output,'ocr-warning.png'),(await win.webContents.capturePage()).toPNG());
+  if(await evaluate('document.getElementById("ocrNotice").hidden'))throw new Error('Warning vanished on closing preferences');
+  fs.writeFileSync(safetyPath,JSON.stringify({paused:false,consecutive_failures:0}));
+  await evaluate('window.dispatchEvent(new Event("focus"))');
+  await until(()=>evaluate('document.getElementById("ocrNotice").hidden'));
+  report.checks.push({ocr_notice_opens_capture:true,ocr_notice_persists_until_recovered:true});
   await click('#agentOpen');await until(()=>evaluate('!document.getElementById("agentPanel").hidden'));
   await click('#agentQuestion');await win.webContents.insertText('Keep this question');
   await click('#agentConfigure');await until(()=>evaluate('!document.getElementById("settingsFields").disabled'));

@@ -38,6 +38,7 @@ _logger.addHandler(_file_handler)
 _ocr_queue: queue.Queue = queue.Queue(maxsize=50000)
 _ocr_guard = OcrSafetyGuard(appdata_folder)
 _ocr_run_lock = threading.Lock()
+_ocr_settings_changed = threading.Event()
 
 
 def get_ocr_safety_status():
@@ -46,6 +47,7 @@ def get_ocr_safety_status():
 
 def reset_ocr_safety():
     _ocr_guard.reset()
+    _ocr_settings_changed.set()
 
 
 def mean_structured_similarity_index(
@@ -417,7 +419,10 @@ ocr_compute_mode = "smart"
 def set_ocr_compute_mode(mode: str):
     global ocr_compute_mode
     if mode in ("aggressive", "smart", "on_charge_only", "eco", "disabled"):
-        ocr_compute_mode = mode
+        if ocr_compute_mode != mode:
+            ocr_compute_mode = mode
+            _logger.info("OCR processing mode changed to %s", mode)
+            _ocr_settings_changed.set()
 
 def get_ocr_compute_mode() -> str:
     global ocr_compute_mode
@@ -474,7 +479,7 @@ def _get_battery_level() -> int:
     return 100
 
 
-def ocr_one_frame(ts, use_apple_vision=False):
+def ocr_one_frame(ts, use_apple_vision=False, *, retry=False):
     """OCR a single captured frame by timestamp, persist its text + embedding,
     and return (text, words_coords). Returns None if the screenshot file is gone.
 
@@ -482,12 +487,14 @@ def ocr_one_frame(ts, use_apple_vision=False):
     Lightweight enough to call inline on Apple Vision (no torch); doctr is only
     lazy-loaded as a fallback when Vision is unavailable.
     """
+    if get_ocr_compute_mode() == "disabled":
+        raise OcrSafetyError("Text recognition is disabled in settings.")
     if not os.path.exists(os.path.join(screenshots_path, f"{ts}.webp")):
         return None
     if not _ocr_run_lock.acquire(blocking=False):
         raise OcrSafetyError("Text recognition is already running. Try again shortly.")
     try:
-        _ocr_guard.ensure_available()
+        _ocr_guard.ensure_available(retry=retry)
         return _ocr_one_frame(ts, use_apple_vision)
     finally:
         _ocr_run_lock.release()
@@ -510,7 +517,8 @@ def _ocr_one_frame(ts, use_apple_vision=False):
     del screenshot
 
     embedding = get_embedding(text) if text.strip() else np.zeros(384, dtype=np.float32)
-    update_entry_ocr(ts, text, embedding, words_coords)
+    if not update_entry_ocr(ts, text, embedding, words_coords):
+        return None
     return text, words_coords
 
 
@@ -524,14 +532,19 @@ def _process_ocr_batch(timestamps_list, num_threads=4, use_apple_vision=False):
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     torch.set_num_threads(num_threads)
 
+    completed = 0
     for ts in timestamps_list:
         try:
-            ocr_one_frame(ts, use_apple_vision=use_apple_vision)
+            if ocr_one_frame(ts, use_apple_vision=use_apple_vision, retry=True) is not None:
+                completed += 1
         except OcrSafetyError as e:
             print(f"OCR worker paused: {e}")
             break
         except Exception as e:
             print(f"OCR worker error for {ts}: {e}")
+    if not completed and get_pending_ocr_timestamps_in_set(timestamps_list):
+        # A clean process exit must not clear a failure streak without progress.
+        raise SystemExit(1)
 
 
 def _run_ocr_subprocess(batch, threads, use_apple_vision, timeout):
@@ -541,7 +554,9 @@ def _run_ocr_subprocess(batch, threads, use_apple_vision, timeout):
         raise OcrSafetyError("Text recognition is already running. Try again shortly.")
     proc = None
     try:
-        _ocr_guard.ensure_available()
+        if get_ocr_compute_mode() == "disabled":
+            raise OcrSafetyError("Text recognition is disabled in settings.")
+        _ocr_guard.ensure_available(retry=True)
         # Never inherit a held threading lock or native framework state via fork.
         proc = get_context("spawn").Process(
             target=_process_ocr_batch, args=(batch, threads, use_apple_vision))
@@ -556,7 +571,7 @@ def _run_ocr_subprocess(batch, threads, use_apple_vision, timeout):
         if hung or exitcode != 0:
             state = _ocr_guard.record_failure(f"timeout={hung}, exitcode={exitcode}")
             if state.get("paused"):
-                _logger.error(state["reason"])
+                _logger.error("%s Retry eligible at %.0f", state["reason"], state["retry_at"])
         else:
             _ocr_guard.record_success()
         return hung, exitcode
@@ -632,6 +647,50 @@ def _get_batch_params(pending_count: int) -> tuple:
     return (10, 2, 1.0)
 
 
+def _wait_for_ocr(seconds):
+    _ocr_settings_changed.wait(seconds)
+    _ocr_settings_changed.clear()
+
+
+def _next_ocr_batch():
+    """Keep queued work in place until safety and power policy allow a batch."""
+    first = _ocr_queue.get()
+    accumulate = True
+    while True:
+        state = _ocr_guard.status()
+        count = _ocr_queue.qsize() + 1
+        if get_ocr_compute_mode() == "disabled" or state["disk_free_bytes"] < state["minimum_free_bytes"]:
+            _wait_for_ocr(30)
+            accumulate = False
+            continue
+        if state["paused"]:
+            remaining = state.get("retry_at", float("inf")) - time.time()
+            if remaining > 0:
+                _wait_for_ocr(min(30, remaining))
+                accumulate = False
+                continue
+        size, threads, mult = _get_batch_params(count)
+        if not size:
+            _wait_for_ocr(30)
+            accumulate = False
+            continue
+        if state["paused"]:
+            _logger.info("Retrying OCR after %d failures with one frame", state["consecutive_failures"])
+            size = 1
+        elif accumulate and count < size:
+            accumulate = False
+            _wait_for_ocr(ocr_cooldown * mult)
+            continue
+        batch = [first]
+        for _ in range(size - 1):
+            try:
+                batch.append(_ocr_queue.get_nowait())
+            except queue.Empty:
+                break
+        _logger.info("OCR batch: %d pending, batch=%d, threads=%d, mode=%s", count, len(batch), threads, ocr_compute_mode)
+        return batch, threads, mult
+
+
 def ocr_worker_thread():
     """Background worker: processes OCR in batches with cooldown periods.
 
@@ -645,7 +704,7 @@ def ocr_worker_thread():
     """
     _logger.info("OCR worker thread started")
 
-    # On startup, re-queue any orphaned stub entries (text='') from previous sessions
+    # On startup, re-queue any orphaned stub entries (text=NULL) from previous sessions
     orphans = get_pending_ocr_timestamps()
     if orphans:
         _logger.info(f"Found {len(orphans)} orphaned entries without OCR, re-queuing")
@@ -657,49 +716,7 @@ def ocr_worker_thread():
                 break
 
     while True:
-        # Block until at least one item arrives
-        first_ts = _ocr_queue.get()
-
-        # Check power mode to determine accumulation wait
-        _, _, cooldown_mult_pre = _get_batch_params(_ocr_queue.qsize() + 1)
-        accumulate_time = ocr_cooldown * cooldown_mult_pre
-        _logger.debug(f"OCR worker: first item received, waiting {accumulate_time:.0f}s for batch (mult={cooldown_mult_pre})")
-        time.sleep(accumulate_time)
-
-        # Collect all pending timestamps
-        pending = [first_ts]
-        while not _ocr_queue.empty():
-            try:
-                pending.append(_ocr_queue.get_nowait())
-            except queue.Empty:
-                break
-
-        max_batch, threads, cooldown_mult = _get_batch_params(len(pending))
-        _logger.info(f"OCR batch: {len(pending)} pending, max_batch={max_batch}, threads={threads}, cooldown_mult={cooldown_mult}, mode={ocr_compute_mode}")
-
-        if max_batch == 0:
-            # No work this cycle (disabled mode, on_charge_only/eco on battery, or
-            # eco while still charging): put everything back and wait for the next tick.
-            for ts in pending:
-                try:
-                    _ocr_queue.put_nowait(ts)
-                except queue.Full:
-                    break
-            for _ in pending:
-                _ocr_queue.task_done()
-            continue
-
-        batch = pending[:max_batch]
-
-        # Put back unprocessed timestamps for next cycle
-        overflow = pending[max_batch:]
-        for ts in overflow:
-            try:
-                _ocr_queue.put_nowait(ts)
-            except queue.Full:
-                break
-        for _ in overflow:
-            _ocr_queue.task_done()  # Replacements own their new queue task.
+        batch, threads, cooldown_mult = _next_ocr_batch()
 
         # Process batch in a subprocess — all memory freed on exit
         # Timeout: 10s per frame max, kill if hung
@@ -719,10 +736,10 @@ def ocr_worker_thread():
                     break
             for _ in batch:
                 _ocr_queue.task_done()
-            time.sleep(60)
+            _wait_for_ocr(60)
             continue
         batch_duration = time.time() - batch_start
-        _logger.info(f"OCR subprocess done: {len(batch)} frames in {batch_duration:.0f}s ({batch_duration/len(batch):.1f}s/frame), overflow={len(overflow)}, hung={was_hung}, exitcode={exitcode}")
+        _logger.info(f"OCR subprocess done: {len(batch)} frames in {batch_duration:.0f}s ({batch_duration/len(batch):.1f}s/frame), overflow={_ocr_queue.qsize()}, hung={was_hung}, exitcode={exitcode}")
 
         # Mark all batch tasks as done in the queue
         for _ in batch:
@@ -739,6 +756,11 @@ def ocr_worker_thread():
                 except queue.Full:
                     break
 
+        # Failure backoff is persisted across restarts. Do not add a regular
+        # cooldown (potentially hours) to the scheduled recovery time.
+        if _ocr_guard.status()["paused"]:
+            continue
+
         # Cooldown between batches.
         # In boost mode (cooldown_mult < 1.0): use short fixed cooldown
         # In normal mode: rest at least as long as the batch took
@@ -747,5 +769,5 @@ def ocr_worker_thread():
         else:
             effective_cooldown = max(ocr_cooldown, batch_duration)
         _logger.info(f"OCR cooldown: {effective_cooldown:.0f}s (mult={cooldown_mult})")
-        time.sleep(effective_cooldown)
+        _wait_for_ocr(effective_cooldown)
 

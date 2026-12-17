@@ -115,3 +115,12 @@
   .preferences input:not([type="checkbox"]), .preferences select { font-size:16px; }
 }
 @media(prefers-reduced-motion:reduce) { #settingsModalOverlay { transition:none; } }
+
+#ocrNotice { position:fixed; z-index:1001; left:22px; top:24px; }
+#ocrNoticeOpen { display:flex; align-items:center; gap:8px; padding:10px 14px; border-radius:20px; border:1px solid #866733; background:#302512; color:#ffda8b; font:600 13px/18px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; cursor:pointer; box-shadow:0 2px 10px #0006; }
+#ocrNoticeOpen:hover { background:#493619; }
+#ocrNoticeOpen:focus-visible { outline:2px solid #ffda8b; outline-offset:3px; }
+#ocrNoticeOpen .bi-chevron-right { font-size:11px; }
+@media (max-width:1160px) {
+  #ocrNotice { top:76px; left:12px; }
+}

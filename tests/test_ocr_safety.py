@@ -1,5 +1,6 @@
 """Verify that low disk and repeated worker failures cannot cause endless retries."""
 import json
+import queue
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -25,7 +26,7 @@ def test_low_space_blocks_ocr_without_clearing_pending_data(guard, monkeypatch):
     assert not guard.capture_available()
 
 
-def test_repeated_failures_survive_restart_and_require_explicit_reset(guard):
+def test_repeated_failures_survive_restart_and_allow_explicit_reset(guard):
     guard.record_failure("timeout")
     guard.ensure_available()
     guard.record_failure("timeout")
@@ -176,9 +177,9 @@ def test_on_demand_safety_pause_returns_503(monkeypatch):
         assert response.get_json()['error'] == 'Paused for safety'
 
 
-def test_deferring_batch_preserves_pending_tasks_without_inflating_queue(monkeypatch):
-    import queue
+def test_deferring_batch_preserves_pending_tasks_without_inflating_queue(monkeypatch, guard):
     from openrelife import screenshot as sc
+    monkeypatch.setattr(sc, "_ocr_guard", guard)
 
     class StopLoop(Exception):
         pass
@@ -199,9 +200,124 @@ def test_deferring_batch_preserves_pending_tasks_without_inflating_queue(monkeyp
             raise StopLoop()
 
     monkeypatch.setattr(sc, "_run_ocr_subprocess", deferred)
-    monkeypatch.setattr(sc.time, "sleep", sleep)
+    monkeypatch.setattr(sc, "_wait_for_ocr", sleep)
     with pytest.raises(StopLoop):
         sc.ocr_worker_thread()
     assert pending.qsize() == 3
     assert pending.unfinished_tasks == 3
     assert sorted(pending.get_nowait() for _ in range(3)) == [1, 2, 3]
+
+def test_legacy_pause_retries_after_restart_without_erasing_history(guard, monkeypatch):
+    now = 10000
+    monkeypatch.setattr(ocr_safety.time, "time", lambda: now)
+    guard.state_path.write_text(json.dumps({
+        "paused": True, "consecutive_failures": 2, "updated_at": now - 59,
+        "last_failure": "timeout=True, exitcode=-9", "reason": "Resume it in settings."
+    }))
+    restarted = ocr_safety.OcrSafetyGuard(guard.storage)
+    assert restarted.status()["retry_at"] == now + 1
+    with pytest.raises(ocr_safety.OcrSafetyError):
+        restarted.ensure_available(retry=True)
+    now += 1
+    restarted.ensure_available(retry=True)
+    with pytest.raises(ocr_safety.OcrSafetyError):
+        restarted.ensure_available()  # No inline viewer probes.
+    for delay in (120, 240, 480, 960, 1920, 3600, 3600):
+        state = restarted.record_failure("timeout")
+        assert state["retry_at"] == now + delay
+        now += delay
+        restarted.ensure_available(retry=True)
+    restarted.record_success()
+    assert not guard.status()["paused"]
+    assert guard.status()["consecutive_failures"] == 0
+    assert "retry_at" not in guard.status()
+
+
+@pytest.mark.parametrize("block", ["disabled", "disk", "power", "corrupt"])
+def test_worker_obeys_policy_before_retry(guard, monkeypatch, block):
+    from openrelife import screenshot as sc
+    guard.state_path.write_text(json.dumps({"paused": True, "consecutive_failures": 2, "updated_at": 1}))
+    work = queue.Queue()
+    for ts in range(3):
+        work.put(ts)
+    monkeypatch.setattr(sc, "_ocr_guard", guard)
+    monkeypatch.setattr(sc, "_ocr_queue", work)
+    monkeypatch.setattr(sc, "ocr_compute_mode", "disabled" if block == "disabled" else "smart")
+    monkeypatch.setattr(sc, "_get_batch_params", lambda count: (0 if block == "power" else 2, 1, 1))
+    if block == "disk":
+        monkeypatch.setattr(ocr_safety.shutil, "disk_usage", lambda path: SimpleNamespace(free=2**30))
+    if block == "corrupt":
+        guard.state_path.write_text("invalid")
+    monkeypatch.setattr(sc, "_wait_for_ocr", Mock(side_effect=TimeoutError))
+    with pytest.raises(TimeoutError):
+        sc._next_ocr_batch()
+    assert work.unfinished_tasks == 3
+    assert guard.status()["paused"]
+
+
+def test_worker_retries_once_then_resumes_normal_batching(guard, monkeypatch):
+    from openrelife import screenshot as sc
+    now = 10000
+    monkeypatch.setattr(ocr_safety.time, "time", lambda: now)
+    guard.record_failure("timeout")
+    guard.record_failure("timeout")
+    monkeypatch.setattr(sc, "_ocr_guard", guard)
+    monkeypatch.setattr(sc, "_ocr_queue", queue.Queue())
+    monkeypatch.setattr(sc, "ocr_compute_mode", "smart")
+    monkeypatch.setattr(sc, "ocr_cooldown", 86400)
+    monkeypatch.setattr(sc, "get_pending_ocr_timestamps", lambda: [1, 2, 3])
+    monkeypatch.setattr(sc, "get_pending_ocr_timestamps_in_set", lambda batch: [])
+    monkeypatch.setattr(sc, "_get_batch_params", lambda count: (2, 1, 1))
+    batches = []
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def process(batch, *args):
+        batches.append(batch)
+        if len(batches) == 1:
+            assert now == 10060
+            guard.ensure_available(retry=True)
+            guard.record_success()
+            return False, 0
+        raise StopIteration
+
+    monkeypatch.setattr(sc, "_wait_for_ocr", advance)
+    monkeypatch.setattr(sc, "_run_ocr_subprocess", process)
+    with pytest.raises(StopIteration):
+        sc.ocr_worker_thread()
+    assert batches == [[1], [2, 3]]
+    assert not guard.status()["paused"]
+
+
+def test_zero_progress_probe_is_not_a_success(monkeypatch):
+    from openrelife import screenshot as sc
+    import sys
+    monkeypatch.setitem(sys.modules, "torch", Mock())
+    monkeypatch.setattr(sc, "ocr_one_frame", Mock(side_effect=ValueError("broken model")))
+    monkeypatch.setattr(sc, "get_pending_ocr_timestamps_in_set", lambda batch: batch)
+    with pytest.raises(SystemExit) as exc:
+        sc._process_ocr_batch([1])
+    assert exc.value.code != 0
+
+def test_incomplete_resume_request_does_not_override_disabled_mode(guard, monkeypatch, tmp_path):
+    from openrelife import app as module, screenshot as sc
+    monkeypatch.setattr(sc, "_ocr_guard", guard)
+    monkeypatch.setattr(sc, "ocr_compute_mode", "disabled")
+    monkeypatch.setattr(module, "appdata_folder", str(tmp_path))
+    guard.record_failure("timeout")
+    guard.record_failure("timeout")
+    with module.app.test_client() as client:
+        for patch in ({}, {"ocr_compute_mode": "invalid"}):
+            assert client.post("/api/settings/ocr-compute-mode", json=patch).status_code == 400
+    assert sc.get_ocr_compute_mode() == "disabled"
+    assert guard.status()["paused"]
+
+
+def test_transient_disk_error_blocks_only_until_next_check(guard, monkeypatch):
+    usage = Mock(side_effect=[OSError(), SimpleNamespace(free=20 * 2**30)])
+    monkeypatch.setattr(ocr_safety.shutil, "disk_usage", usage)
+    with pytest.raises(ocr_safety.OcrSafetyError):
+        guard.ensure_available(retry=True)
+    guard.ensure_available(retry=True)

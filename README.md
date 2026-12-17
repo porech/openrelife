@@ -25,6 +25,17 @@ to Rewind.ai and Windows Recall, forked from [OpenRecall](https://github.com/ope
 - **Privacy controls:** pause when inactive and skip supported private browser windows.
 - **Local storage:** screenshots and search data stay on your device. Cloud AI is optional.
 
+## Text recognition
+
+A warning in the viewer opens **Settings → Capture** when OCR is paused.
+After two consecutive worker failures, OpenReLife retries one screenshot
+after a minute. Further failures double the wait up to one hour. Recovery
+respects power settings and requires at least 10 GiB of free space.
+Choosing **Disabled** keeps OCR off until you change the mode yourself.
+
+The semantic search model loads from its local cache when available.
+The first download or repair of an incomplete cache needs a connection.
+
 ## Ask your history
 
 Ask questions about your screenshots using Codex, Claude or a custom command,

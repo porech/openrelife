@@ -2,6 +2,7 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 import logging
 import sys
+from pathlib import Path
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -14,6 +15,14 @@ EMBEDDING_DIM: int = 384  # Dimension for all-MiniLM-L6-v2
 # Global model cache
 _model_cache = None
 
+def _cached_model_path():
+    # Even local_files_only with a Hub ID can issue a HEAD request. Supplying
+    # the snapshot directory also keeps optional file probes on disk.
+    from huggingface_hub import try_to_load_from_cache
+    modules = try_to_load_from_cache(f"sentence-transformers/{MODEL_NAME}", "modules.json")
+    return str(Path(modules).parent) if isinstance(modules, str) else None
+
+
 def get_model():
     """Lazy load the SentenceTransformer model"""
     global _model_cache
@@ -24,7 +33,14 @@ def get_model():
             # This small model uses CPU inference to keep long-running workers
             # bounded; other platforms retain automatic device selection.
             device = "cpu" if sys.platform == "darwin" else None
-            _model_cache = SentenceTransformer(MODEL_NAME, device=device)
+            snapshot = _cached_model_path()
+            if snapshot:
+                try:
+                    _model_cache = SentenceTransformer(snapshot, device=device, local_files_only=True)
+                except (OSError, ValueError):
+                    logger.warning("Incomplete embedding model cache, attempting download")
+            if _model_cache is None:
+                _model_cache = SentenceTransformer(MODEL_NAME, device=device)
             logger.info(f"SentenceTransformer model '{MODEL_NAME}' loaded successfully.")
         except Exception as e:
             logger.error(f"Failed to load SentenceTransformer model '{MODEL_NAME}': {e}")

@@ -3852,23 +3852,25 @@ def api_settings_ocr_compute_mode():
         return jsonify({'ocr_compute_mode': get_ocr_compute_mode(),
                         'ocr_safety': get_ocr_safety_status()})
     else:
-        data = request.json
-        mode = data.get('ocr_compute_mode', 'smart')
-        set_ocr_compute_mode(mode)
-        if mode in ('smart', 'aggressive', 'on_charge_only', 'eco'):
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or set(data) != {"ocr_compute_mode"}:
+            return jsonify(error="Choose an OCR processing mode"), 400
+        try:
+            mode = validate_patch(data)["ocr_compute_mode"]
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        try:
+            settings = {}
+            if os.path.exists(settings_path):
+                with open(settings_path, encoding="utf-8") as f:
+                    settings = json.load(f)
+            settings["ocr_compute_mode"] = mode
+            _save_settings_atomically(settings_path, settings)
+        except (OSError, ValueError, TypeError):
+            return jsonify(error="Could not save OCR settings"), 500
+        if mode != "disabled":
             reset_ocr_safety()
-        settings = {}
-        if os.path.exists(settings_path):
-            try:
-                with open(settings_path, 'r') as f:
-                    content = f.read().strip()
-                    if content:
-                        settings = json.loads(content)
-            except Exception:
-                pass
-        settings['ocr_compute_mode'] = mode
-        with open(settings_path, 'w') as f:
-            json.dump(settings, f)
+        set_ocr_compute_mode(mode)
         return jsonify({'success': True})
 
 
