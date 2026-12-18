@@ -1393,7 +1393,7 @@ def timeline_v2():
     <h2 id="agentIntroTitle">Ask AI</h2>
     <p id="agentIntroStatus" role="status"></p>
     <p id="agentDisclosure">Your agent may send your question, earlier replies, app activity, screen text and screenshots to its model provider.</p>
-    <p id="agentIntroTrust" hidden>Only run an agent you trust. It can read files accessible to your Windows account and contact its provider.</p>
+    <p id="agentIntroTrust" hidden>Only run a command you trust. It runs with your Windows permissions and can read, change or delete files, including your OpenReLife archive.</p>
     <details><summary>What stays on this device?</summary>
       <p>OpenReLife saves chat history and diagnostic traces locally. They can include questions, answers and tool results. Older records are pruned after 30 days or earlier for space. Removing a chat leaves its trace.</p>
       <p>Archive deletion requires your confirmation. Use More details under an answer to see the archive data returned to your agent.</p>
@@ -2741,8 +2741,8 @@ def timeline_v2():
       if (window.electronAPI.onOpenFrame) window.electronAPI.onOpenFrame((timestamp) => {
         if (/^\d{10,17}$/.test(String(timestamp))) goToTimestamp(Number(timestamp));
       });
-      window.electronAPI.onOpenSettings(() => {
-          openSettings();
+      window.electronAPI.onOpenSettings((section) => {
+          openSettings(section);
       });
       window.electronAPI.onResetUI(async (options) => {
         // Close the redesigned menu surfaces

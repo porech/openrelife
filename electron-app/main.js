@@ -1,7 +1,8 @@
-const { app, BrowserWindow, globalShortcut, screen, Tray, Menu, nativeImage, clipboard, Notification, dialog, systemPreferences, desktopCapturer, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, globalShortcut, screen, Tray, Menu, nativeImage, nativeTheme, clipboard, Notification, dialog, systemPreferences, desktopCapturer, shell, ipcMain } = require('electron');
 const path = require('path');
 const { spawn } = require('child_process');
 const { runtimePaths, backendOptions, checkWindowsCaptureRuntime } = require('./runtime');
+const { readTaskbarTheme, windowsTrayIcon } = require('./windows-tray');
 const fs = require('fs');
 const crypto = require('crypto');
 const storageOverride = app.commandLine.getSwitchValue('storage-path');
@@ -390,6 +391,8 @@ function createWindow() {
     icon: path.join(__dirname, 'app-icon.png')
   });
 
+  // WM_SETTINGCHANGE also fires when only the Windows taskbar theme changes.
+  if (windowsDesktop) mainWindow.hookWindowMessage(0x001a, refreshTaskbarTheme);
   if (smokeTest) {
     // Exercise local assets without relying on third-party stylesheets.
     mainWindow.webContents.session.webRequest.onBeforeRequest(
@@ -533,7 +536,10 @@ async function openPreferences() {
   // A settings shortcut in an already visible window must preserve its draft.
   if (!mainWindow || !mainWindow.isVisible() || !windowShouldBeVisible) await showWindow();
   else { mainWindow.show(); mainWindow.focus(); }
-  if (mainWindow) mainWindow.webContents.send('open-settings');
+  if (mainWindow) {
+    const section = windowsDesktop && shortcutState().unavailable ? 'general' : undefined;
+    mainWindow.webContents.send('open-settings', section);
+  }
 }
 
 function hideWindow() {
@@ -628,7 +634,67 @@ function handlePauseReminder(paused) {
   }
 }
 
-let shortcutRegistered = false;
+let viewerShortcut = null;
+let preferredShortcut = 'Ctrl+Shift+Space';
+const shortcutFile = () => path.join(app.getPath('userData'), 'viewer-shortcut.txt');
+
+function validShortcut(key) {
+  return typeof key === 'string' && (key === 'Off' ||
+    /^(Ctrl\+Shift|Ctrl\+Alt|Alt\+Shift|Ctrl\+Alt\+Shift)\+(Space|[A-Z0-9]|F(?:[1-9]|10|11))$/.test(key));
+}
+
+function onViewerShortcut() {
+  if (mainWindow && mainWindow.isVisible()) {
+    if (windowsDesktop) return hideWindow();
+    // Refresh the viewer on the current virtual desktop.
+    hideWindow();
+    setTimeout(showWindow, 300);
+    return;
+  }
+  showWindow();
+}
+
+function loadViewerShortcut() {
+  try {
+    const saved = fs.readFileSync(shortcutFile(), 'utf8').trim();
+    if (validShortcut(saved)) preferredShortcut = saved;
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn('Cannot read the saved viewer shortcut.');
+  }
+  if (preferredShortcut !== 'Off' && globalShortcut.register(preferredShortcut, onViewerShortcut)) {
+    viewerShortcut = preferredShortcut;
+  }
+}
+
+function shortcutState() {
+  return { key: preferredShortcut, unavailable: preferredShortcut !== 'Off' && !viewerShortcut };
+}
+
+ipcMain.handle('get-viewer-shortcut', event => windowsDesktop && ownedViewer(event) ? shortcutState() : null);
+ipcMain.handle('set-viewer-shortcut', (event, key) => {
+  if (!windowsDesktop || !ownedViewer(event) || !mainWindow.isVisible() || !mainWindow.isFocused() ||
+      !validShortcut(key)) return { error: 'Open Settings and select a valid keyboard shortcut.' };
+  if (key === viewerShortcut) return shortcutState();
+  // Keep the previous binding until both registration and persistence succeed.
+  if (key !== 'Off' && !globalShortcut.register(key, onViewerShortcut)) {
+    return { error: key + ' is already in use or reserved by Windows. Choose another shortcut or turn it off.' };
+  }
+  if (key !== preferredShortcut) {
+    const file = shortcutFile();
+    try {
+      fs.writeFileSync(file + '.tmp', key);
+      fs.renameSync(file + '.tmp', file);
+    } catch {
+      if (key !== 'Off') globalShortcut.unregister(key);
+      return { error: 'Could not save your shortcut. Check that the app data folder is writable.' };
+    }
+  }
+  if (viewerShortcut) globalShortcut.unregister(viewerShortcut);
+  preferredShortcut = key;
+  viewerShortcut = key === 'Off' ? null : key;
+  updateTrayMenu();
+  return shortcutState();
+});
 
 function updateTrayMenu() {
   if (!tray) return;
@@ -647,12 +713,13 @@ function updateTrayMenu() {
     },
     { type: 'separator' },
     { 
-      label: shortcutRegistered ? 'Show OpenReLife' : 'Show OpenReLife (shortcut unavailable)',
+      label: viewerShortcut || (windowsDesktop && preferredShortcut === 'Off')
+        ? 'Show OpenReLife' : 'Show OpenReLife (shortcut unavailable)',
       click: () => showWindow(),
-      ...(shortcutRegistered ? { accelerator: 'CommandOrControl+Shift+Space' } : {})
+      ...(viewerShortcut ? { accelerator: viewerShortcut } : {})
     },
     { 
-      label: 'Settings', 
+      label: windowsDesktop && shortcutState().unavailable ? 'Settings — change ' + preferredShortcut + '…' : 'Settings',
       click: openPreferences
     },
     { type: 'separator' },
@@ -688,7 +755,22 @@ function updateTrayMenu() {
 let trayIconNormal = null;
 let trayIconPaused = null;
 
-function createTray() {
+let themeTimer;
+let themeRevision = 0;
+
+function refreshTaskbarTheme() {
+  const revision = ++themeRevision;
+  clearTimeout(themeTimer);
+  themeTimer = setTimeout(() => {
+    readTaskbarTheme(dark => {
+      if (revision !== themeRevision || !tray || tray.isDestroyed()) return;
+      loadTrayIcons(dark ?? nativeTheme.shouldUseDarkColors);
+      tray.setImage(isPaused ? trayIconPaused : trayIconNormal);
+    });
+  }, 100);
+}
+
+function loadTrayIcons(dark) {
   const iconPath = path.join(__dirname, 'tray-iconTemplate.png');
   const pausedIconPath = path.join(__dirname, 'tray-icon-pausedTemplate.png');
   
@@ -701,7 +783,19 @@ function createTray() {
   trayIconPaused = pausedIcon.resize({ width: 22 });
   if (process.platform === 'darwin') trayIconPaused.setTemplateImage(true);
   
+  if (process.platform === 'win32') {
+    trayIconNormal = windowsTrayIcon(nativeImage, trayIconNormal, dark);
+    trayIconPaused = windowsTrayIcon(nativeImage, trayIconPaused, dark);
+  }
+}
+
+function createTray() {
+  loadTrayIcons(windowsDesktop && nativeTheme.shouldUseDarkColors);
   tray = new Tray(trayIconNormal);
+  if (windowsDesktop) {
+    nativeTheme.on('updated', refreshTaskbarTheme);
+    refreshTaskbarTheme();
+  }
   updateTrayMenu();
 }
 
@@ -1004,7 +1098,21 @@ app.whenReady().then(async () => {
   }
 
   // Create tray icon right away so app can start in background
+  if (windowsDesktop) loadViewerShortcut();
   if (!smokeTest) createTray();
+  else if (process.platform === 'win32') {
+    // Exercise the packaged templates without touching the desktop tray.
+    for (const dark of [false, true]) {
+      loadTrayIcons(dark);
+      const images = [trayIconNormal, trayIconPaused].map(icon => icon.toBitmap({ scaleFactor: 1 }));
+      if (images[0].equals(images[1]) || images.some(pixels => !pixels.some((alpha, i) =>
+        i % 4 === 3 && alpha === 255 && pixels[i - 1] === (dark ? 255 : 0)))) {
+        console.error('Invalid Windows taskbar icons');
+        return app.exit(1);
+      }
+    }
+    console.log('PASS: packaged light and dark Windows taskbar icons');
+  }
 
   // Start backend server (this will take time on first run)
   try {
@@ -1031,28 +1139,12 @@ app.whenReady().then(async () => {
   createMenu();
   
   
-  // Register global shortcut: Cmd+Shift+Space
-  // ...
-  shortcutRegistered = globalShortcut.register('CommandOrControl+Shift+Space', () => {
-    // ...
-    console.log('🎯 Hotkey pressed: Cmd+Shift+Space');
-    if (mainWindow && mainWindow.isVisible()) {
-      // If already visible, hide and show again to move to current virtual desktop
-      console.log('♻️ Refreshing window position...');
-      hideWindow();
-      setTimeout(showWindow, 300);
-      return;
-    }
-    showWindow();
-  });
-  
-  // ...
-
-
-  updateTrayMenu();
-  if (!shortcutRegistered) {
-    console.error('❌ Failed to register global shortcut');
+  if (!windowsDesktop) {
+    const key = 'CommandOrControl+Shift+Space';
+    viewerShortcut = globalShortcut.register(key, onViewerShortcut) ? key : null;
+    updateTrayMenu();
   }
+  if (!viewerShortcut && preferredShortcut !== 'Off') console.warn('Viewer shortcut unavailable');
 
   // Listen for hide-window from renderer
   ipcMain.on('hide-window', () => {
@@ -1070,7 +1162,7 @@ app.whenReady().then(async () => {
   console.log('='.repeat(50));
   console.log('🎯 OpenReLife Electron App');
   console.log('='.repeat(50));
-  console.log('⌨️  Cmd+Shift+Space: Open/Focus OpenReLife');
+  if (viewerShortcut) console.log('Viewer shortcut:', viewerShortcut);
   console.log('⎋  ESC: Close OpenReLife window');
   console.log('📍 Tray icon: Click to open');
   console.log('='.repeat(50));
@@ -1093,6 +1185,11 @@ app.on('window-all-closed', () => {
 app.on('will-quit', () => {
   // Unregister all shortcuts
   stopAgentTicks();
+  if (windowsDesktop) {
+    nativeTheme.off('updated', refreshTaskbarTheme);
+    clearTimeout(themeTimer);
+    themeRevision++;
+  }
   globalShortcut.unregisterAll();
   stopBackend();
 });

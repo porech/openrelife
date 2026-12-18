@@ -184,63 +184,66 @@ from another process running as the same user.
 
 ### Windows command setup
 
-Select an installed agent and review the command. OpenReLife checks PATH,
-the user's local bin folder, npm and WinGet links. For installations elsewhere,
-choose the executable in Settings. Codex and Claude accept edited arguments.
-Known npm launchers use their native executable or Node directly. For other scripts use Custom command
-with an explicit interpreter. Quote paths containing spaces. Configure your
-provider in the installed CLI before starting Ask AI. The command can read
-your files and use its provider. CLIs that need to write to a normal user
-profile may require the external MCP connection.
+Review the command in **Settings → AI & agents → Ask AI**. Use **Resolve path**
+to expand a command on PATH, in your local bin folder, npm or WinGet links.
+The preview preserves arguments and does not launch anything. Review the
+result before saving. For other locations use **Choose executable**.
+Quote paths containing spaces. For a script, enter the interpreter first.
 
-With an explicit `CODEX_API_KEY` in the desktop environment, the Windows
-Codex preset uses a disposable `CODEX_HOME` for each run. Keep credentials
-out of the command field. A standard Codex profile can fail to start with
-Access denied under the Windows write restrictions. If you use an account
-login, connect from the installed Codex client via external MCP instead.
-A successful test with a simulated provider does not verify account login.
+**Custom command** accepts a noninteractive CLI that reads the prompt on
+stdin and writes the answer to stdout. Use an adapter for an interactive CLI.
+The command runs without shell expansion in a per-question working directory.
+Use `{workspace}` for that directory and `{mcp_config}` for the scoped MCP
+JSON configuration. An agent needs MCP support to use the archive tools.
+Configure the provider in the installed CLI and keep keys out of arguments.
+
+The command and its children run with the Windows permissions of the app.
+Only choose software you trust. It can access environment variables, use
+your login, write caches and modify or delete your files, including the
+archive. The MCP interface exposes search and proposals, with deletion
+confirmed in the app. It cannot restrict direct file access by the CLI.
+OpenReLife asks for a fresh review when migrating from the restricted runner.
+Windows profile directories and `CODEX_HOME` retain their normal values.
 
 ### Hermes on Windows
 
 1. Install Hermes for Windows and configure its model locally. OpenReLife reads
-   the model from `%HERMES_HOME%\config.yaml` or `%USERPROFILE%\.hermes\config.yaml`.
+   the model from `%HERMES_HOME%\config.yaml` when set. Otherwise it checks
+   `%LOCALAPPDATA%\hermes\config.yaml` before `%USERPROFILE%\.hermes\config.yaml`.
    Use a model with a provider and a default model name. The Windows preset
    supports API-key configurations for OpenAI, OpenRouter, Anthropic, Nous and
    DeepSeek, plus a custom OpenAI-compatible endpoint. For a custom endpoint,
-   set the base URL in Hermes. Only a key explicitly configured for that
-   model is passed to the custom endpoint. OAuth-only profiles,
+   set the model's `base_url` and `api_key` or `key_env` in Hermes. You can also
+   set `CUSTOM_BASE_URL` and `CUSTOM_API_KEY` together in Hermes' `.env` file.
+   Only a key configured for that endpoint is passed to it. OAuth-only profiles,
    attached gateways and custom plugins have not been qualified.
 2. In **Settings → AI & agents → Ask AI**, select **Hermes**. Choose
    the absolute path to the trusted `hermes.exe`, or leave `hermes` if it is on
-   the app's PATH. Do not enter credentials, a shell command or additional flags.
+   the app's PATH. Enter **Provider** and **Model** or leave them blank
+   to use the settings in Hermes. Existing provider and model flags are
+   moved into these fields. Custom command also accepts
+   `hermes --provider custom -m MODEL chat -q`.
+   Do not enter credentials or a question. OpenReLife passes the question
+   over standard input with `--query-file -` so it stays out of the process list.
    Save and start a question. Allow time for a cold gateway to start.
 3. Check the linked screenshots. Use **Stop** to cancel.
 
-Only choose a CLI and model provider you trust. Hermes can read files with
-your Windows account's permissions and send content to its provider. Each
-question uses a temporary Hermes profile and the OpenReLife toolset. The app
-passes the selected provider key through the child environment. It does not
-copy the user's Hermes profile, reuse an existing gateway or grant the app's
-deletion capability. Only the app can confirm and perform a proposed deletion.
+The Hermes adapter sets a per-question `HERMES_HOME` for its MCP configuration
+and passes the selected provider key through the child environment. This
+keeps short-lived connection details out of your permanent configuration.
+It leaves Windows profile and cache paths alone.
 
-### Windows isolation qualification
+### Windows command qualification
 
-Installed agents and their children run with a [low integrity token](https://learn.microsoft.com/en-us/windows/win32/secauthz/mandatory-integrity-control).
-Windows prevents them from writing to the normal medium-integrity archive.
-The temporary workspace is labelled low. Other low-integrity locations may
-also be writable. Use a private, local NTFS archive. Each run checks archive
-labels and rejects reparse points, low-integrity objects and unsupported
-volumes. Keep credentials and the archive outside the agent workspace. A
-[Job Object](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
-contains the process tree from startup, including the gateway and scoped
-stdio MCP server. Cancellation, timeout and parent exit stop the job.
+A Windows Job Object tracks the command and its children. Cancellation,
+timeout and process exit stop the job. The workspace is not a sandbox.
 
-Run `python -m pytest -q tests/test_windows_hermes.py` on Windows with the
-Windows extra installed. The tests exercise direct and child writes, including
-a permissive file ACL, and refusal of a low-integrity file. The separate
-`windows_configured_runner_boundary` test covers a synthetic AppContainer client
-with inherited MCP pipes. Only that test admits the synthetic command.
-The packaged smoke test requires HTTP 403 for unqualified presets.
+Run `python -m pytest -q tests/test_windows_hermes.py tests/test_windows_commands.py tests/test_agents.py`
+with the Windows extra installed. These tests compare the parent and child
+identity and integrity level, exercise an unlisted CLI with a writable cache
+outside the workspace, verify scoped MCP search and reject destructive tools.
+They cover cancellation, timeout, parallel searches and cleanup. The packaged
+smoke test rejects unreviewed commands.
 
 For an end-to-end check, run this in a noninteractive Windows worker session
 with Node 24, a packaged app, a synced backend and a trusted Hermes install.

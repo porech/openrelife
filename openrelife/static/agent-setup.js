@@ -46,6 +46,9 @@ window.openrelifeAgentSetup = api => {
     el('agentIntroTitle').textContent = setup.reason ? 'Set up Ask AI' : 'Ask AI · ' + name;
     status.textContent = setup.reason || (setup.modified || setup.preset === 'custom'
       ? 'Review the command in Settings. Only run a command you trust.' : '');
+    if (setup.hermes_profile) {
+      status.textContent = 'OpenReLife will give this Hermes command the selected provider credentials and a temporary configuration for OpenReLife search tools.';
+    }
     status.hidden = !status.textContent;
     el('agentIntroTrust').hidden = !setup.windows && setup.preset !== 'hermes';
     settings.textContent = setup.reason ? 'Open settings' : 'Change agent';

@@ -41,6 +41,8 @@ The first download or repair of an incomplete cache needs a connection.
 Ask questions about your screenshots with Codex, Claude or a custom command on Windows and macOS, or Hermes on Windows,
 configured in **Settings → AI & agents**. A local MCP server also connects external
 assistants. Your chosen command may send retrieved content to its cloud provider.
+On Windows, only configure a command you trust. It runs with your permissions
+and can modify or delete your files, including your archive.
 
 Press **Cmd+Enter** to start a search. **Esc** hides the viewer while it runs.
 Click the notification or a session bubble to return. The bar starts a
@@ -70,9 +72,12 @@ use **System Settings → Privacy & Security → Open Anyway**.
 2. Extract the entire ZIP into a new folder. Keep the files together and run
    **OpenReLife.exe** as a standard user. The first launch needs internet access
    to prepare Python dependencies. OCR and semantic models may download later.
-3. Use **Ctrl+Shift+Space** or the tray icon to open the timeline. Use **Quit**
-   in the tray before replacing the application folder. Keep the archive in
-   your private Windows profile.
+3. Use **Ctrl+Shift+Space** or the tray menu to open the timeline. If the shortcut
+   is already in use, open **Settings → General → Keyboard shortcuts** from the
+   tray. Choose another combination or **Off**, then save. You can also free the
+   original shortcut in the other app and click **Retry**.
+4. Use **Quit** in the tray before replacing the application folder. Keep the
+   archive in your private Windows profile.
 
 The ZIP and app are unsigned. Windows may warn about an unknown publisher
 or block execution. Keep system protections enabled. The checksum verifies

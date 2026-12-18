@@ -86,6 +86,15 @@
 .preferences-switch-row small { display:block; font-size:12px; color:var(--pref-muted); margin-top:5px; }
 .preferences-switch-row input { accent-color:#8589dd; flex:none; width:18px; height:18px; }
 .preferences-code { display:block; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace; color:var(--pref-text); background:var(--pref-field); border:1px solid var(--pref-line); border-radius:9px; padding:14px; margin:18px 0 14px; }
+#viewerShortcutEditor { container-type:inline-size; font-size:12px; margin-top:18px; }
+.preferences-shortcut-choice { display:flex; gap:8px; align-items:center; margin-top:8px; }
+.preferences-shortcut-choice select { flex:1; min-width:0; }
+.preferences-shortcut-choice select:first-child { flex:1.55; }
+.preferences-shortcut-choice:has(#viewerKey[disabled]) span, #viewerKey[disabled] { display:none; }
+@container (max-width:290px) {
+  .preferences-shortcut-choice { display:grid; grid-template-columns:minmax(0,1fr); }
+  .preferences-shortcut-choice span { display:none; }
+}
 .preferences-list { margin:18px 0 0; }
 .preferences-list > div { display:flex; justify-content:space-between; gap:20px; padding:14px 0; border-bottom:1px solid var(--pref-line); font-size:12px; }
 .preferences-list dt { font-weight:400; }

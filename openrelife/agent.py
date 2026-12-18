@@ -18,6 +18,7 @@ import time
 from flask import jsonify, request
 
 from openrelife.archive import Archive
+from openrelife.windows_commands import uses_hermes
 from openrelife.retrieval import (conversation_prompt, follow_up_context, inherit_search,
                                   record_coverage, search_strategy, search_summary)
 from openrelife.agent_output import EXPORT_PROMPT, VISUAL_PROMPT, presentation, validated_export, validated_visual
@@ -39,11 +40,16 @@ _TERMINAL_CODES = re.compile(r'(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b
 
 def _hermes_result(output, code):
     """Only a successful stdout response is an answer. Keep diagnostics in the trace."""
-    if code:
-        detail = ' '.join(output.lower().split())
+    detail = ' '.join(output.lower().split())
+    # Some Hermes versions report gateway failures on stdout and exit zero.
+    if detail.startswith("hermes couldn't start the model connection: gateway connection timed out"):
+        return '', 'Hermes timed out starting its gateway. Check Hermes with hermes doctor and try again.'
+    if code or detail.startswith("hermes couldn't start the model connection:"):
         if 'service_manager_unavailable' in detail and 'schtasks.exe' in detail:
             return '', ('Hermes could not check Windows Task Scheduler to start its gateway. '
                         'Try again. If this keeps happening, check Task Scheduler and run `hermes doctor`.')
+        if not code:
+            return '', 'Hermes could not start the model connection. Check the provider and model in Hermes.'
         return '', f'Hermes stopped before returning an answer (exit code {code}). See More details.'
     if not output.strip():
         return '', 'Hermes returned no answer.'
@@ -77,6 +83,29 @@ def control_token_from_parent():
         with os.fdopen(fd, closefd=fd != 0) as stream:
             return stream.read(256).strip()
     return os.environ.pop('OPENRELIFE_CONTROL_TOKEN', None)
+
+
+def _hermes_fields(data):
+    """Split legacy command flags for the editor without losing the chosen model."""
+    from openrelife.windows_commands import hermes_options
+    line = data['command'].strip()
+    args = [line] if line.lower().endswith('hermes.exe') and '"' not in line else _split_command(line)
+    if not args:
+        raise ValueError('Enter the Hermes executable name or path.')
+    options = hermes_options(args[1:])
+    for name in ('provider', 'model'):
+        value = data.get('hermes_' + name, '')
+        if not isinstance(value, str):
+            raise ValueError('Enter a provider and model name or leave the fields blank.')
+        if value.strip():
+            if name in options and value.strip() != options[name]:
+                raise ValueError('Enter the Hermes provider and model only once. Remove flags from the executable field.')
+            options[name] = value.strip()
+    flags = [part for key, flag in [('provider', '--provider'), ('model', '-m')]
+             if key in options for part in (flag, options[key])]
+    hermes_options(flags)
+    return dict(data, command=subprocess.list2cmdline(args[:1]),
+                hermes_provider=options.get('provider', ''), hermes_model=options.get('model', '')), flags
 
 
 class AgentService:
@@ -144,6 +173,8 @@ class AgentService:
             shell_command = shlex.join(command)
         if sys.platform == 'win32':
             from openrelife.windows_commands import resolve
+            if data['preset'] == 'hermes':
+                data, _ = _hermes_fields(data)
             available = {name: bool(resolve(name)) for name in ('codex', 'claude', 'hermes')}
         else:
             available = {key: shutil.which(key, path=self.command_path()) is not None for key in ('codex', 'claude')}
@@ -163,13 +194,15 @@ class AgentService:
         if data.get('preset') not in PRESETS or not isinstance(data.get('command'), str):
             raise ValueError('Choose a preset and a command')
         if data['preset'] == 'hermes':
-            from openrelife.windows_commands import resolve_hermes
-            data = dict(data, command=resolve_hermes(data['command']))
+            data, _ = _hermes_fields(data)
+            data['command'] = subprocess.list2cmdline(self._resolve_command(data)[:1])
         command = _split_command(data['command'])
         timeout = int(data.get('timeout_seconds', 300))
         if not command or len(data['command']) > 10000 or not 10 <= timeout <= 1800:
             raise ValueError('Invalid command or timeout (10–1800 seconds)')
         saved = {key: data[key] for key in ('preset', 'command')} | {'timeout_seconds': timeout}
+        if data['preset'] == 'hermes':
+            saved.update(hermes_provider=data['hermes_provider'], hermes_model=data['hermes_model'])
         path = self.storage / 'agent-settings.json'
         with path.with_suffix('.tmp').open('w') as stream:
             os.chmod(stream.name, 0o600); json.dump(saved, stream)
@@ -396,10 +429,14 @@ class AgentService:
     def _resolve_command(self, settings):
         command = settings['command']
         if sys.platform == 'win32':
-            from openrelife.windows_commands import resolve, resolve_hermes
+            from openrelife.windows_commands import hermes_options, resolve, resolve_hermes
             if settings['preset'] == 'hermes':
-                return [resolve_hermes(command)]
+                fields, flags = _hermes_fields(settings)
+                return [resolve_hermes(fields['command']), *flags]
             args = _split_command(command)
+            if uses_hermes(settings['preset'], args):
+                hermes_options(args[1:])
+                return [resolve_hermes(args[0] if args else ''), *args[1:]]
             prefix = resolve(args[0]) if args else []
             if not prefix:
                 if args and Path(args[0]).suffix.lower() in ('.bat', '.cmd', '.ps1', '.py'):
@@ -430,7 +467,7 @@ class AgentService:
         path = os.path.abspath(argv[0])
         signature = ['ask-v1', settings['preset'], settings['command'], path, os.path.realpath(path)]
         if os.name == 'nt':
-            signature.extend(['windows-cli-v2', argv])
+            signature.extend(['windows-user-v1', argv])
         return hashlib.sha256(json.dumps(signature).encode()).hexdigest()
 
     def _setup_status(self, settings):
@@ -446,6 +483,7 @@ class AgentService:
                 reason = str(error)
         return {'preset': preset, 'modified': preset in ('codex', 'claude') and command != PRESETS[preset],
                 'windows': os.name == 'nt', 'reason': reason,
+                'hermes_profile': os.name == 'nt' and not reason and uses_hermes(preset, argv),
                 'key': self._command_key(settings, argv) if not reason else None}
 
     def setup(self, approval=None):
@@ -858,14 +896,15 @@ class AgentService:
             preset = settings['preset']
             self.workspace_root.mkdir(exist_ok=True)
             workspace = Path(tempfile.mkdtemp(prefix=run['run_id'] + '-', dir=self.workspace_root))
-            hermes = os.name == 'nt' and preset == 'hermes'
             if os.name == 'nt':
-                from openrelife.windows_hermes import HERMES_ARGS, check_archive
+                from openrelife.windows_hermes import launch_args
                 if not run.get('_review'):
                     run['_deadline'] = time.monotonic() + settings['timeout_seconds']
                     threading.Thread(target=self._watchdog, args=(run,), daemon=True).start()
-                check_archive(self.storage, workspace.resolve(), run['cancel'])
             command = self._resolve_command(settings)
+            hermes = os.name == 'nt' and uses_hermes(preset, command)
+            if os.name == 'nt' and not self._reviewed(run.get('_setup_key')):
+                raise PermissionError('Review the Windows command before starting a search.')
             if run.get('_setup_key') and run['_setup_key'] != self._command_key(settings, command):
                 raise PermissionError('Agent path changed while queued. Review the command before retrying.')
             # The external-client connection contains a reusable archive token.
@@ -877,7 +916,15 @@ class AgentService:
             server = {'command': sys.executable, 'args': [*self.mcp_command()[1:-1], connection],
                       'env': {'OPENRELIFE_RUN_TOKEN': token, 'OPENRELIFE_RUN_ID': run['run_id'],
                               'PYTHONPATH': str(Path(__file__).resolve().parent.parent), 'PYTHONDONTWRITEBYTECODE': '1'}}
-            env = None
+            if os.name == 'nt':
+                from openrelife.windows_commands import environment
+                env = environment(hermes=hermes)
+                env['PATH'] = self.command_path()
+            else:
+                env = {key: value for key, value in os.environ.items()
+                       if key not in ('OPENRELIFE_CONTROL_TOKEN', 'OPENRELIFE_CONTROL_FD')}
+                env.update(PYTHONPATH=str(Path(__file__).resolve().parent.parent), PYTHONDONTWRITEBYTECODE='1',
+                           TOKENIZERS_PARALLELISM='false', PATH=self.command_path())
             if not hermes:
                 config = workspace / 'mcp.json'; config.write_text(json.dumps({'mcpServers': {'openrelife': server}})); os.chmod(config, 0o600)
                 if preset == 'codex':
@@ -897,17 +944,11 @@ class AgentService:
                     command += ['--mcp-config', str(config)]
                 else:
                     command = [argument.replace('{mcp_config}', str(config)).replace('{workspace}', str(workspace)) for argument in command]
-                if os.name == 'nt':
-                    from openrelife.windows_commands import environment
-                    env = environment(preset, workspace)
-                else:
-                    env = {key: value for key, value in os.environ.items() if key not in ('OPENRELIFE_CONTROL_TOKEN', 'OPENRELIFE_CONTROL_FD')}
-                env.update(OPENRELIFE_CONNECTION=connection, OPENRELIFE_MCP_CONFIG=str(config), OPENRELIFE_RUN_TOKEN=token,
-                           OPENRELIFE_RUN_ID=run['run_id'], PYTHONPATH=str(Path(__file__).resolve().parent.parent),
-                           PYTHONDONTWRITEBYTECODE='1', TOKENIZERS_PARALLELISM='false', PATH=self.command_path())
+                env.update(OPENRELIFE_CONNECTION=connection, OPENRELIFE_MCP_CONFIG=str(config),
+                           OPENRELIFE_RUN_TOKEN=token, OPENRELIFE_RUN_ID=run['run_id'])
             redacted = [value.replace(token, '<run-token>') for value in command]
             if hermes:
-                redacted.extend(HERMES_ARGS)
+                redacted = launch_args(redacted)
             self.trace(run, {'type': 'command', 'preset': preset, 'argv': redacted, 'timeout_seconds': settings['timeout_seconds'],
                              'continued_review': bool(run.get('_review'))})
             if os.name != 'nt':
@@ -944,7 +985,7 @@ class AgentService:
                 prompt = self._prompt(run)
                 started = {'type': 'process_started', 'pid': process.pid, 'mode': run['mode']}
                 if os.name == 'nt':
-                    started.update(bridge_pid=process.bridge_pid, isolation=process.isolation)
+                    started.update(isolation=process.isolation)
                 self.trace(run, started)
             try:
                 process.stdin.write(prompt)
@@ -1108,6 +1149,24 @@ def register_agent_routes(app, storage, control_token=None):
         if not service.control_token:
             return jsonify(error='Protected agent access is not enabled'), 503
         return response(lambda: service.setup() if request.method == 'GET' else service.setup(request.get_json()['key']))
+
+    @app.route('/api/agent/resolve', methods=['POST'])
+    def agent_resolve():
+        if not service.control_token or sys.platform != 'win32':
+            return jsonify(error='Open the Windows desktop app to resolve a command.'), 403
+
+        def resolve():
+            data = request.get_json()
+            if (not isinstance(data, dict) or data.get('preset') not in PRESETS or
+                    not isinstance(data.get('command'), str) or len(data['command']) > 10000):
+                raise ValueError('Choose a preset and enter a command.')
+            argv = service._resolve_command(data)
+            if data['preset'] == 'hermes':
+                fields, _ = _hermes_fields(data)
+                return dict(command=subprocess.list2cmdline(argv[:1]),
+                            hermes_provider=fields['hermes_provider'], hermes_model=fields['hermes_model'])
+            return {'command': subprocess.list2cmdline(argv)}
+        return response(resolve)
 
     @app.route('/api/agent/settings', methods=['GET', 'POST'])
     def agent_settings():

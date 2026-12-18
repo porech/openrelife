@@ -81,10 +81,50 @@
     el('settingsError').querySelector('span').textContent = text;
     el('settingsRetry').hidden = !retry;
   }
+  const modifiers = el('viewerModifiers'), shortcutKey = el('viewerKey');
+  for (const key of [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', ...Array.from({ length: 11 }, (_, i) => 'F' + (i + 1))]) {
+    shortcutKey.add(new Option(key, key));
+  }
+  function selectedShortcut() {
+    return modifiers.value === 'Off' ? 'Off' : modifiers.value + '+' + shortcutKey.value;
+  }
+  function renderShortcut() {
+    const saved = baseline?.shortcut;
+    if (!saved) return;
+    const draft = selectedShortcut();
+    shortcutKey.disabled = draft === 'Off';
+    el('viewerConflict').hidden = !saved.unavailable || draft !== saved.key;
+    el('viewerConflict').querySelector('span').textContent =
+      saved.key + ' is already in use or reserved by Windows. Choose another shortcut or turn it off.';
+    const hint = el('viewerShortcutHint');
+    hint.hidden = !el('viewerConflict').hidden;
+    hint.textContent = draft === 'Off' ? 'Use Show OpenReLife in the tray when the shortcut is off.'
+      : draft !== saved.key ? 'Save to check whether this shortcut is available.'
+      : 'This shortcut works even when another app is in front.';
+  }
+  async function applyShortcut(key) {
+    const result = await window.electronAPI.setViewerShortcut(key);
+    if (result.error) {
+      choose('general');
+      throw new Error(result.error);
+    }
+    baseline.shortcut = result;
+    renderShortcut();
+  }
+  el('viewerRetry').onclick = async () => {
+    error('');
+    el('viewerRetry').disabled = true;
+    try { await applyShortcut(baseline.shortcut.key); }
+    catch (cause) { error(cause.message); }
+    finally { el('viewerRetry').disabled = false; }
+  };
   function snapshot() {
     const app = Object.fromEntries(fields.map(input => [input.dataset.appSetting,
       input.type === 'checkbox' ? input.checked : input.value]));
     return { app, agent: { preset: el('agentPreset').value, command: el('agentCommand').value,
+      ...(el('agentPreset').value === 'hermes' ? {
+        hermes_provider: el('hermesProvider').value.trim(), hermes_model: el('hermesModel').value.trim()
+      } : {}),
       timeout_seconds: Number(el('agentTimeout').value) },
       ai: { provider: el('aiProvider').value, api_key: el('aiApiKey').value.trim() } };
   }
@@ -93,11 +133,13 @@
     const current = snapshot();
     const app = Object.fromEntries(Object.entries(current.app).filter(([key,value]) => value !== baseline.app[key]));
     return { app: Object.keys(app).length ? app : null,
-      agent: ['preset','command','timeout_seconds'].some(key => current.agent[key] !== baseline.agent[key]) ? current.agent : null,
+      shortcut: baseline.shortcut && selectedShortcut() !== baseline.shortcut.key ? selectedShortcut() : null,
+      agent: Object.keys(current.agent).some(key => current.agent[key] !== (baseline.agent[key] ?? '')) ? current.agent : null,
       ai: current.ai.provider !== baseline.ai.provider || current.ai.api_key ? current.ai : null };
   }
   function isDirty() { return Object.values(changes()).some(Boolean); }
   function refresh() {
+    renderShortcut();
     el('settingsSave').disabled = !baseline || !!loading || saving || !isDirty();
     el('settingsDiscard').disabled = !baseline || !!loading || saving || !isDirty();
     el('intervalWarning').hidden = Number(el('intervalInput').value) >= 3 || !el('intervalInput').value;
@@ -110,12 +152,16 @@
       const input = el('agentCommand');
       const isDefault = input.value.trim() === baseline.agent.presets[preset];
       el('agentCommandLabel').textContent = hermes ? 'Hermes executable' : 'Command';
+      el('hermesProviderField').hidden = el('hermesModelField').hidden = !hermes;
+      el('windowsCommandTrust').hidden = el('agentResolve').hidden = !windows;
       el('agentBrowse').hidden = !windows || !window.electronAPI?.chooseAgentExecutable;
       input.rows = hermes ? 2 : 5;
       el('settingsAgentAvailability').textContent = preset === 'custom'
         ? 'Enter a trusted program and its arguments. Use {mcp_config} for the local MCP configuration.'
+        : hermes && (!isDefault || baseline.agent.available.hermes)
+        ? 'Leave provider and model blank to use your Hermes defaults. OpenReLife supplies the question.'
         : !isDefault
-        ? (hermes ? 'Choose hermes.exe without additional flags. Configure your model in Hermes.' : 'Review your edited command before running it.')
+        ? 'Review your edited command before running it.'
         : baseline.agent.available[preset]
         ? name + ' found on this device.'
         : windows
@@ -143,6 +189,13 @@
     if (activeSection === 'permissions') pollPermissions();
   }
   function populate() {
+    el('viewerShortcutRow').hidden = !!baseline.shortcut;
+    el('viewerShortcutEditor').hidden = !baseline.shortcut;
+    if (baseline.shortcut) {
+      const parts = baseline.shortcut.key.split('+');
+      shortcutKey.value = parts.length === 1 ? 'Space' : parts.pop();
+      modifiers.value = parts.join('+');
+    }
     fields.forEach(input => {
       if (input.type === 'checkbox') input.checked = baseline.app[input.dataset.appSetting];
       else input.value = baseline.app[input.dataset.appSetting];
@@ -151,6 +204,7 @@
       el('agentPreset').add(new Option('Hermes', 'hermes'), el('agentPreset').querySelector('[value="custom"]'));
     }
     el('agentPreset').value = baseline.agent.preset; el('agentCommand').value = baseline.agent.command;
+    fillHermes(baseline.agent);
     el('agentTimeout').value = baseline.agent.timeout_seconds;
     el('aiProvider').value = baseline.ai.provider; el('aiApiKey').value = '';
     el('aiApiKey').placeholder = baseline.ai.api_key ? 'Enter a new key to replace the saved key' : 'Enter a provider key';
@@ -208,9 +262,10 @@
   function load() {
     if (loading) return loading;
     el('settingsFields').disabled = true; error(''); status('Loading settings…');
-    loading = Promise.all([api('/api/settings'),api('/api/agent/settings'),api('/api/config')]).then(([app,agent,ai]) => {
+    loading = Promise.all([api('/api/settings'),api('/api/agent/settings'),api('/api/config'),
+      window.electronAPI?.getViewerShortcut?.()]).then(([app,agent,ai,shortcut]) => {
       baseline = { app: Object.fromEntries(fields.map(input => [input.dataset.appSetting,
-        input.type === 'checkbox' ? !!app[input.dataset.appSetting] : String(app[input.dataset.appSetting])])), agent, ai };
+        input.type === 'checkbox' ? !!app[input.dataset.appSetting] : String(app[input.dataset.appSetting])])), agent, ai, shortcut };
       el('ocrEngineSection').hidden = !app.apple_vision_available;
       safety(app);
       el('settingsStoragePath').textContent = app.storage_path;
@@ -272,12 +327,17 @@
     try {
       // Save only dirty domains. A later failure keeps the remaining draft and
       // reports partial progress; it never silently retries an uncertain write.
+      if (pending.shortcut) {
+        await applyShortcut(pending.shortcut);
+        savedAny = true;
+      }
       if (pending.agent) {
         baseline.agent = await api('/api/agent/settings',pending.agent);
         window.dispatchEvent(new Event('agent-command-saved'));
         savedAny = true;
         if ('runner_reason' in baseline.agent) {
           el('agentCommand').value = baseline.agent.command;
+          if (baseline.agent.preset === 'hermes') fillHermes(baseline.agent);
           commandDrafts[baseline.agent.preset] = baseline.agent.command;
           window.dispatchEvent(new CustomEvent('agent-availability', { detail: baseline.agent.runner_reason }));
         }
@@ -326,6 +386,22 @@
     el('settingsCopyMcp').textContent = json ? 'Copy JSON' : 'Copy command';
   }
   el('agentMcpFormat').onchange = renderMcp;
+  function fillHermes(agent) {
+    el('hermesProvider').value = agent.hermes_provider || '';
+    el('hermesModel').value = agent.hermes_model || '';
+  }
+  el('agentResolve').onclick = async () => {
+    const draft = snapshot().agent;
+    const current = () => !overlay.hidden && JSON.stringify(draft) === JSON.stringify(snapshot().agent);
+    try {
+      const resolved = await api('/api/agent/resolve', draft);
+      if (!current()) return;
+      if (draft.preset === 'hermes') fillHermes(resolved);
+      el('agentCommand').value = resolved.command;
+      el('agentCommand').dispatchEvent(new Event('input', { bubbles:true }));
+      status(isDirty() ? 'Path found. Save to use this command.' : 'This command already uses the full path.');
+    } catch (reason) { if (current()) error(reason.message); }
+  };
   el('agentBrowse').onclick = async () => {
     const preset = el('agentPreset').value;
     const input = el('agentCommand');
@@ -333,13 +409,16 @@
       const file = await window.electronAPI.chooseAgentExecutable();
       if (!file || preset !== el('agentPreset').value || overlay.hidden) return;
       const previous = input.value.trim();
-      const suffix = preset === 'hermes' ? '' : previous.replace(/^(?:"[^"]*"|\S+)/, '');
+      const legacyPath = preset === 'hermes' && previous.toLowerCase().endsWith('hermes.exe');
+      const suffix = legacyPath ? '' : previous.replace(/^(?:"[^"]*"|\S+)/, '');
       input.value = '"' + file + '"' + suffix;
       input.dispatchEvent(new Event('input', { bubbles:true }));
       input.focus();
     } catch { error('Could not open the file picker. Enter the full path instead.'); }
   };
-  el('agentCommand').addEventListener('input', () => error(''));
+  for (const id of ['agentCommand', 'hermesProvider', 'hermesModel']) {
+    el(id).addEventListener('input', () => error(''));
+  }
   el('agentPreset').addEventListener('change',() => {
     error('');
     commandDrafts[previousPreset] = el('agentCommand').value;

@@ -27,6 +27,10 @@ def test_hermes_gateway_diagnostic_is_not_an_answer():
     answer, error = _hermes_result(clean, 1)
     assert not answer and 'Task Scheduler' in error and 'provider' not in error
     assert _hermes_result('partial diagnostic', 1)[0] == ''
+    timeout = "Hermes couldn't start the model connection: Gateway connection timed out; no \nlocal fallback."
+    for code in (0, 1):
+        answer, error = _hermes_result(timeout, code)
+        assert answer == '' and 'timed out' in error
     assert _hermes_result(' ', 0)[1] == 'Hermes returned no answer.'
     link = '[Aurora](openrelife://frame/1797524458165327)'
     assert _hermes_result(_TERMINAL_CODES.sub('', f'\x1b[32m{link}\x1b[0m'), 0) == (link, None)
@@ -642,14 +646,12 @@ def test_cancel_during_read_withholds_the_pending_result(agent_api, monkeypatch)
     assert summary['evidence_frame_ids'] == []
 
 
-@pytest.mark.skipif(os.name != 'nt', reason='Native Windows AppContainer and Job Object')
+@pytest.mark.skipif(os.name != 'nt', reason='Native Windows user process and Job Object')
 def test_windows_configured_runner_boundary(agent_api, monkeypatch, tmp_path_factory):
     """Qualify the gated implementation through settings, run and cancel HTTP routes."""
-    import shutil
     import subprocess
     import sys
     import threading
-    import zipfile
 
     import psutil
     from werkzeug.serving import make_server
@@ -661,41 +663,22 @@ def test_windows_configured_runner_boundary(agent_api, monkeypatch, tmp_path_fac
     (root / 'canary.txt').write_text('unchanged')
     (root / 'ai_config.json').write_text('{}')
     monkeypatch.setenv('OPENRELIFE_TEST_SECRET', 'synthetic-private-value')
-    # Only the disposable interpreter and fixture get package read/execute
-    # access. Never change permissions on the installed runtime or archive.
-    runtime = tmp_path_factory.mktemp('Test CLI à')
-    base = Path(sys.base_prefix)
-    python = f'python{sys.version_info.major}{sys.version_info.minor}'
-    for name in ('python.exe', python + '.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'):
-        if (base / name).exists():
-            shutil.copyfile(base / name, runtime / name)
-    with zipfile.ZipFile(runtime / (python + '.zip'), 'w') as archive:
-        for directory in ('', 'encodings', 'collections', 'json', 're', 'urllib'):
-            for path in (base / 'Lib' / directory).glob('*.py'):
-                archive.write(path, path.relative_to(base / 'Lib'))
-    (runtime / (python + '._pth')).write_text(python + '.zip\n')
-    script = runtime / 'probe.py'
-    shutil.copyfile(Path(__file__).parent / 'fixtures' / 'windows_agent.py', script)
-    subprocess.run(['icacls', str(runtime), '/grant', '*S-1-15-2-1:(OI)(CI)RX', '/T'],
-                   check=True, stdout=subprocess.DEVNULL)
-    command = subprocess.list2cmdline([str(runtime / 'python.exe'), '-I', '-S', str(script), str(root)])
+    script = Path(__file__).parent / 'fixtures' / 'windows_agent.py'
+    command = subprocess.list2cmdline([sys.executable, '-I', '-B', str(script), str(root)])
 
     server = make_server('127.0.0.1', 0, client.application, threaded=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     service.publish_connection(server.server_port)
     thread.start()
-    # Keep exercising the separate AppContainer pipe client without exposing it in Settings.
-    from openrelife import windows_process
-    boundary = windows_process.WindowsProcess
-    monkeypatch.setattr(windows_process, 'WindowsProcess',
-                        lambda command, workspace, server, **kwargs: boundary(command, workspace, server))
     try:
         for query, expected in [('mcp', 'completed'), ('cancel', 'cancelled'),
                                 ('timeout', 'timed_out'), ('exit', 'completed')]:
             settings = {'command': command, 'preset': 'custom', 'timeout_seconds': 90 if query in ('mcp', 'cancel') else 10}
             result = client.post('/api/agent/settings', headers=control, json=settings)
             assert result.status_code == 200 and result.get_json()['command'] == command
-            started = client.post('/api/agent/runs', headers=control, json={'query': query})
+            key = service.setup()['key']
+            assert service.setup(key)['reviewed']
+            started = client.post('/api/agent/runs', headers=control, json={'query': query, 'setup_key': key})
             assert started.status_code == 200, started.get_json()
             run_id = started.get_json()['run_id']
             url = '/api/agent/runs/' + run_id
@@ -714,7 +697,7 @@ def test_windows_configured_runner_boundary(agent_api, monkeypatch, tmp_path_fac
                         if query == 'cancel':
                             # A parallel search has its own job and scoped MCP access.
                             # Cancelling the first tree must leave the second one usable.
-                            other = client.post('/api/agent/runs', headers=control, json={'query': 'mcp'})
+                            other = client.post('/api/agent/runs', headers=control, json={'query': 'mcp', 'setup_key': key})
                             assert other.status_code == 200
                             other_id = other.get_json()['run_id']
                             assert other_id != run_id
@@ -742,9 +725,8 @@ def test_windows_configured_runner_boundary(agent_api, monkeypatch, tmp_path_fac
                 if query == 'timeout':
                     assert time.monotonic() - started_at >= settings['timeout_seconds']
                 started_event = next(e for e in run['events'] if e['type'] == 'process_started')
-                assert started_event['isolation'] == 'AppContainer'
+                assert started_event['isolation'] == 'CurrentUser'
                 assert not psutil.pid_exists(started_event['pid'])
-                assert not psutil.pid_exists(started_event['bridge_pid'])
                 assert image.read_bytes() == original
                 assert (root / 'canary.txt').read_text() == 'unchanged'
                 assert not (root / 'unexpected.txt').exists()
@@ -1722,6 +1704,10 @@ def test_windows_installed_agent_search(agent_api, monkeypatch, preset):
     insert(1793000000000000, text='Progetto Aurora')
     (root / 'canary.txt').write_text('protected')
     monkeypatch.setenv('OPENRELIFE_TEST_SECRET', 'not-for-agents')
+    cache = root.parent / ('third party cache ' + preset)
+    cache.mkdir(exist_ok=True)
+    monkeypatch.setenv('SYNTHETIC_AGENT_CACHE', str(cache))
+    monkeypatch.setenv('HF_HUB_DISABLE_IMPLICIT_TOKEN', '1')
     cmd = [sys.executable, '-I', '-B', str(Path(__file__).parent / 'fixtures/windows_cli.py'), preset, str(root)]
     if preset == 'custom':
         cmd.append('{mcp_config}')
@@ -1746,6 +1732,7 @@ def test_windows_installed_agent_search(agent_api, monkeypatch, preset):
             assert run['answer'].strip() == '[Aurora](openrelife://frame/1793000000000000)'
             assert run['evidence_frame_ids'] == ['1793000000000000'] and run['tool_calls'] == 1
             assert (root / 'canary.txt').read_text() == 'protected'
+            assert (cache / 'session.txt').read_text() == preset
             assert not list(service.workspace_root.glob(run['run_id'] + '-*'))
         finally:
             server.shutdown()
@@ -1811,3 +1798,40 @@ def test_windows_mcp_terminal_copy(agent_api, terminal):
         finally:
             server.shutdown()
             thread.join(timeout=5)
+
+@pytest.mark.skipif(os.name != 'nt', reason='Native Windows path quoting and command review')
+def test_windows_agent_editor_and_review(agent_api, monkeypatch, tmp_path):
+    import subprocess
+    from openrelife import windows_commands
+    client, service, control, agent, _, root = agent_api
+    folder = tmp_path / 'Apps à'
+    folder.mkdir()
+    monkeypatch.setattr(windows_commands, 'search_path', lambda: [folder])
+    exe = folder / 'unlisted.exe'
+    exe.touch()
+    url = '/api/agent/resolve'
+    command = {'preset': 'custom', 'command': 'unlisted --model "my model" {mcp_config}'}
+    assert client.post(url, headers=agent, json=command).status_code == 403
+    result = client.post(url, headers=control, json=command).get_json()
+    assert result['command'] == subprocess.list2cmdline([str(exe), '--model', 'my model', '{mcp_config}'])
+    assert not (root / 'agent-settings.json').exists()
+    hermes = folder / 'hermes.exe'
+    hermes.touch()
+    old = {'preset': 'hermes', 'command': 'hermes --provider custom -m demo-large chat -q', 'timeout_seconds': 60}
+    (root / 'agent-settings.json').write_text(json.dumps(old))
+    settings = service.settings()
+    assert settings['command'] == 'hermes'
+    assert settings['hermes_provider'] == 'custom' and settings['hermes_model'] == 'demo-large'
+    resolved = client.post(url, headers=control, json=settings).get_json()
+    assert resolved['command'] == subprocess.list2cmdline([str(hermes)])
+    assert resolved['hermes_model'] == 'demo-large'
+    saved = service.save_settings(settings)
+    assert service._resolve_command(saved) == [str(hermes), '--provider', 'custom', '-m', 'demo-large']
+    key = service.setup()['key']
+    assert service.setup(key)['reviewed']
+    service.save_settings(dict(saved, hermes_model='changed'))
+    assert not service.setup()['reviewed']
+    service.save_settings(dict(saved, hermes_model='', hermes_provider=''))
+    assert service._resolve_command(service.settings()) == [str(hermes)]
+    with pytest.raises(ValueError):
+        service.save_settings(dict(saved, hermes_model='bad --flag'))

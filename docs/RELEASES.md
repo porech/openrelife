@@ -128,7 +128,7 @@ Confirm quit releases the port. Record OS, architecture, digest, timings and
 the result. Keep screenshots, logs and passwords out of Git and CI artifacts.
 The first install needs network access for Python and model dependencies.
 On Windows, test installed agents on a synthetic archive before shipping.
-Verify the archive write guard, cancellation and the copied MCP settings
+Verify command review, user profile writes, cancellation and the copied MCP settings
 for JSON clients, PowerShell and Command Prompt.
 
 ## Rehearse and publish on GitHub
@@ -200,6 +200,6 @@ Exercise OCR with disabled recognition first, then enable it on a pending
 synthetic frame. A cold Windows CPU worker has a ten-minute minimum timeout
 budget. Verify that the viewer responds during inference and that the frame
 is searchable over MCP after restarting the app. A zero embedding only
-qualifies text search. Run the [Windows isolation and packaged Hermes checks](AGENT_INTEGRATION.md#windows-isolation-qualification).
+qualifies text search. Run the [Windows command and packaged Hermes checks](AGENT_INTEGRATION.md#windows-command-qualification).
 Verify that cancellation and timeout stop the process tree. Keep the packaged
 rejection check for unsupported commands.

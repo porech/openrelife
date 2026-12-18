@@ -39,3 +39,29 @@ test('Windows recording reports missing native components separately', () => {
   assert.throws(() => checkWindowsCaptureRuntime(root, file => !file.endsWith('mfplat.dll')),
     /Media Feature Pack.*mfplat/);
 });
+
+const {
+  parseTaskbarTheme, windowsTrayIcon
+} = require('../windows-tray');
+
+test('Windows taskbar follows the system theme independently of the app theme', () => {
+  const output = 'HKEY_CURRENT_USER\\...\r\n    AppsUseLightTheme    REG_DWORD    0x1\r\n';
+  assert.equal(parseTaskbarTheme(output + '    SystemUsesLightTheme    REG_DWORD    0x0\r\n'), true);
+  assert.equal(parseTaskbarTheme('SystemUsesLightTheme REG_DWORD 0x1'), false);
+  assert.equal(parseTaskbarTheme(output), null);
+  assert.equal(parseTaskbarTheme('SystemUsesLightTheme REG_DWORD 0x10'), null);
+});
+
+test('Windows tray tint keeps transparent pixels and antialiased edges', () => {
+  const size = { width: 3, height: 1 };
+  const icon = {
+    getSize: () => size,
+    toBitmap: () => Buffer.from([0,0,0,0, 20,30,40,90, 1,2,3,255])
+  };
+  const nativeImage = { createFromBitmap(pixels, dimensions) {
+    assert.deepEqual(dimensions, size);
+    return [...pixels];
+  } };
+  assert.deepEqual(windowsTrayIcon(nativeImage, icon, true), [0,0,0,0, 90,90,90,90, 255,255,255,255]);
+  assert.deepEqual(windowsTrayIcon(nativeImage, icon, false), [0,0,0,0, 0,0,0,90, 0,0,0,255]);
+});

@@ -1,6 +1,6 @@
 {
   "name": "openrelife",
-  "version": "1.1.24",
+  "version": "1.1.25",
   "description": "OpenReLife - Screen Memory",
   "main": "main.js",
   "scripts": {
@@ -93,6 +93,7 @@
     "files": [
       "main.js",
       "runtime.js",
+      "windows-tray.js",
       "preload.js",
       "package.json",
       "tray-iconTemplate.png",

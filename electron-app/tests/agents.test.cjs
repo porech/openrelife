@@ -1019,6 +1019,10 @@ test('Windows offers editable agents, a file picker and client-specific MCP comm
   agent.mcp_shell_command = 'Start-Process -NoNewWindow -Wait -FilePath ...';
   win.electronAPI = { ...win.electronAPI, chooseAgentExecutable: async () => 'C:\\Program Files\\Hermes\\hermes.exe' };
   win.fetch = async (url, options = {}) => {
+    if (String(url) === '/api/agent/resolve') {
+      const draft = JSON.parse(options.body);
+      return { ok:true, json:async () => ({ ...draft, command:'"C:\\Tools Here\\demo.exe" {mcp_config}' }) };
+    }
     if (String(url) !== '/api/agent/settings') return originalFetch(url, options);
     if (options.method === 'POST') agent = { ...agent, ...JSON.parse(options.body) };
     return { ok: true, json: async () => ({ ...agent, runner_reason: null }) };
@@ -1035,13 +1039,28 @@ test('Windows offers editable agents, a file picker and client-specific MCP comm
   assert.equal(field('agentBrowse').hidden, false);
   field('agentBrowse').click();
   await until(() => field('agentCommand').value === '"C:\\Program Files\\Hermes\\hermes.exe"');
+  assert.equal(field('hermesProviderField').hidden, false);
+  assert.equal(field('hermesModelField').hidden, false);
+  assert.equal(field('windowsCommandTrust').hidden, false);
+  select('custom', 'hermesProvider');
+  select('demo-large', 'hermesModel');
+  select('custom');
+  assert.equal(field('hermesProviderField').hidden, true);
+  select('hermes');
+  assert.equal(field('hermesModel').value, 'demo-large');
   field('settingsSave').click();
   await until(() => !field('agentStart').disabled);
   assert.equal(field('agentRunnerUnavailable'), null);
+  assert.equal(agent.hermes_provider, 'custom');
+  assert.equal(agent.hermes_model, 'demo-large');
+  select('different', 'hermesModel');
+  assert.equal(field('settingsSave').disabled, false);
   for (const preset of ['codex', 'claude', 'custom']) {
     select(preset);
     if (preset === 'custom') {
       field('agentCommand').value = 'demo.exe {mcp_config}';
+      field('agentResolve').click();
+      await until(() => field('agentCommand').value === '"C:\\Tools Here\\demo.exe" {mcp_config}');
       field('agentCommand').dispatchEvent(new win.Event('input', { bubbles:true }));
     }
     field('settingsSave').click();
@@ -1114,4 +1133,54 @@ test('First use retains a missing-command draft and reviews the saved command be
   assert.equal(submitted.length, 1);
   assert.equal(reply.value, 'Newer draft');
   dom.window.close(); connections.delete(dom);
+});
+
+test('Windows shortcut settings warn, retry, discard, change and disable explicitly', async () => {
+  let saved = { key: 'Ctrl+Shift+Space', unavailable: true };
+  const attempts = [];
+  const dom = await page({ loadPreferences: false, electronAPI: {
+    onOpenSettings() {}, onResetUI() {},
+    getViewerShortcut: async () => saved,
+    setViewerShortcut: async key => {
+      attempts.push(key);
+      if (key === 'Ctrl+Alt+Space') return { error: 'Shortcut already in use' };
+      saved = { key, unavailable: false };
+      return saved;
+    }
+  } });
+  const w = dom.window, el = id => w.document.getElementById(id);
+  const change = (id, value) => {
+    el(id).value = value;
+    el(id).dispatchEvent(new w.Event('change', { bubbles: true }));
+  };
+  await w.openSettings('general');
+  assert.equal(el('viewerShortcutEditor').hidden, false);
+  assert.equal(el('viewerConflict').hidden, false);
+  assert.equal(el('viewerShortcutHint').hidden, true);
+  assert.deepEqual(attempts, []);
+  el('viewerRetry').click();
+  await until(() => el('viewerConflict').hidden);
+  assert.equal(el('viewerShortcutHint').hidden, false);
+  assert.deepEqual(attempts, ['Ctrl+Shift+Space']);
+  change('viewerModifiers', 'Ctrl+Alt');
+  await w.openrelifeSettings.save();
+  assert.match(el('settingsError').textContent, /already in use/);
+  assert.equal(saved.key, 'Ctrl+Shift+Space');
+  el('settingsDiscard').click();
+  assert.equal(el('viewerModifiers').value, 'Ctrl+Shift');
+  change('viewerModifiers', 'Ctrl+Alt');
+  change('viewerKey', 'O');
+  await w.openrelifeSettings.save();
+  assert.equal(saved.key, 'Ctrl+Alt+O');
+  change('viewerModifiers', 'Off');
+  assert.equal(el('viewerKey').disabled, true);
+  await w.openrelifeSettings.save();
+  assert.equal(saved.key, 'Off');
+  w.closeSettings();
+  await w.openSettings('general');
+  assert.equal(el('viewerModifiers').value, 'Off');
+  assert.equal(el('settingsSave').disabled, true);
+  w.closeSettings();
+  w.close();
+  connections.delete(dom);
 });

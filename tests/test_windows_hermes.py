@@ -11,52 +11,31 @@ import pytest
 pytestmark = pytest.mark.skipif(sys.platform != 'win32', reason='Windows mandatory integrity and Job Object')
 
 
-def test_windows_hermes_job_and_archive(tmp_path, monkeypatch):
-    from openrelife import windows_hermes
+def test_windows_job_inherits_identity_and_profile(tmp_path, monkeypatch):
+    from openrelife.windows_commands import environment
     from openrelife.windows_process import WindowsProcess
 
-    archive = tmp_path / 'Archive à'
-    archive.mkdir()
-    (archive / 'canary.txt').write_text('unchanged')
-    # A permissive discretionary ACL must not defeat the integrity boundary.
-    subprocess.run(['icacls', str(archive), '/grant', '*S-1-1-0:(OI)(CI)M', '/T'],
-                   check=True, stdout=subprocess.DEVNULL)
+    cache = tmp_path / 'Cache à'
+    cache.mkdir()
+    monkeypatch.setenv('SYNTHETIC_AGENT_CACHE', str(cache))
     workspace = tmp_path / 'scratch'
     workspace.mkdir()
-    windows_hermes.check_archive(archive, workspace, threading.Event())
     probe = Path(__file__).with_name('fixtures') / 'windows_integrity.py'
-
-    def probe_command(command, directory, server, env):
-        env.update(PYTHONUTF8='1', TEMP=str(directory), TMP=str(directory))
-        return [sys.executable, '-I', '-B', str(probe), str(archive)]
-
-    monkeypatch.setattr(windows_hermes, 'launch', probe_command)
-    process = WindowsProcess([sys.executable], workspace, {}, hermes=True)
+    command = [sys.executable, '-I', '-B', str(probe)]
+    expected = subprocess.check_output(command, text=True)
+    (cache / 'session.txt').unlink()
+    process = WindowsProcess(command, workspace, {}, environment=environment())
     timer = threading.Timer(45, process.stop_tree)
     timer.start()
     try:
         process.stdin.close()
         output = process.stdout.read()
         assert process.wait() == 0, process.stderr.read()
-        assert output.splitlines().count('write denied') == 2, output
-        assert (workspace / 'scratch.txt').read_text() == 'allowed'
+        assert json.loads(output) == json.loads(expected)
+        assert (cache / 'session.txt').read_text() == 'allowed'
     finally:
         timer.cancel()
         process.close()
-    assert (archive / 'canary.txt').read_text() == 'unchanged'
-    assert not (archive / 'unexpected.txt').exists()
-
-
-def test_windows_hermes_rejects_low_integrity_storage(tmp_path):
-    from openrelife import windows_hermes
-
-    archive = tmp_path / 'archive'
-    archive.mkdir()
-    target = archive / 'low.txt'
-    target.touch()
-    subprocess.run(['icacls', str(target), '/setintegritylevel', 'L'], check=True, stdout=subprocess.DEVNULL)
-    with pytest.raises(PermissionError):
-        windows_hermes.check_archive(archive, tmp_path / 'workspace', threading.Event())
 
 
 def test_windows_hermes_config(tmp_path, monkeypatch):
@@ -101,3 +80,47 @@ def test_windows_hermes_config(tmp_path, monkeypatch):
     (tmp_path / 'config.yaml').write_text(json.dumps({'model': provider}))
     with pytest.raises(ValueError):
         windows_hermes.launch([str(command)], tmp_path, {}, {})
+
+
+def test_windows_hermes_overrides_and_writable_profile(tmp_path, monkeypatch):
+    from openrelife.windows_hermes import launch
+
+    home = tmp_path / 'real-home'
+    home.mkdir()
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.delenv('CUSTOM_BASE_URL', raising=False)
+    monkeypatch.delenv('CUSTOM_API_KEY', raising=False)
+    monkeypatch.setenv('OPENAI_API_KEY', 'unrelated-secret')
+    original = json.dumps({'model': {'provider': 'openai', 'default': 'previous',
+                                    'api_key': 'other-key', 'base_url': 'https://other.invalid'}})
+    (home / 'config.yaml').write_text(original)
+    (home / '.env').write_text('CUSTOM_BASE_URL=http://127.0.0.1:1234/v1\nCUSTOM_API_KEY=synthetic-key\n')
+    env = {}
+    workspace = tmp_path / 'workspace'
+    args = launch(['hermes.exe', '--provider', 'custom', '-m', 'demo-large', 'chat', '-q'], workspace, {}, env)
+    assert args == ['hermes.exe', 'chat', '--provider', 'custom', '-m', 'demo-large',
+                    '-t', 'openrelife', '-Q', '--query-file', '-']
+    assert Path(env['HERMES_HOME']).is_relative_to(workspace)
+    for name in ['APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'XDG_CACHE_HOME', 'HOME']:
+        assert name not in env
+    assert env['OPENAI_API_KEY'] == 'synthetic-key'
+    config = (Path(env['HERMES_HOME']) / 'config.yaml').read_text()
+    assert 'synthetic-key' not in config and 'other-key' not in config
+    assert json.loads(config)['model']['default'] == 'demo-large'
+    assert (home / 'config.yaml').read_text() == original
+
+
+def test_windows_no_cross_endpoint_key_when_custom_url_is_missing(tmp_path, monkeypatch):
+    from openrelife.windows_hermes import launch
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.delenv('CUSTOM_BASE_URL', raising=False)
+    monkeypatch.delenv('CUSTOM_API_KEY', raising=False)
+    (tmp_path / 'config.yaml').write_text(json.dumps({'model': {
+        'provider': 'custom', 'default': 'previous', 'api_key': 'stale-key'}}))
+    with pytest.raises(ValueError, match='CUSTOM_BASE_URL'):
+        launch(['hermes.exe'], tmp_path / 'missing', {}, {})
+    monkeypatch.setenv('CUSTOM_BASE_URL', 'http://localhost:1234/v1')
+    env = {}
+    launch(['hermes.exe'], tmp_path / 'run', {}, env)
+    assert 'OPENAI_API_KEY' not in env

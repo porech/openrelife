@@ -21,6 +21,8 @@ function exportAgentContent(request) {
 
 contextBridge.exposeInMainWorld('electronAPI', {
   exportAgentContent,
+  getViewerShortcut: () => ipcRenderer.invoke('get-viewer-shortcut'),
+  setViewerShortcut: key => ipcRenderer.invoke('set-viewer-shortcut', key),
   chooseAgentExecutable: () => ipcRenderer.invoke('choose-agent-executable'),
   claimSearchIntroduction: () => ipcRenderer.invoke('claim-search-introduction'),
   onResetUI: (callback) => ipcRenderer.on('reset-ui', (_event, value) => callback(value)),

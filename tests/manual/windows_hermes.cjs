@@ -91,7 +91,7 @@ async function ask({ cli, click, wait, send, evaluate, until, storage, evidence 
   const traces = path.join(storage, 'agent', 'traces');
   const events = fs.readdirSync(traces).filter(f => f.endsWith('.jsonl'))
     .flatMap(file => fs.readFileSync(path.join(traces, file), 'utf8').trim().split('\n').map(JSON.parse));
-  assert.ok(events.some(e => e.type === 'process_started' && e.isolation === 'LowIntegrity'));
+  assert.ok(events.some(e => e.type === 'process_started' && e.isolation === 'CurrentUser'));
   assert.ok(events.some(e => e.type === 'tool_result' && e.tool === 'find_frames' && e.frame_ids.includes(stamp)));
   assert.ok(events.some(e => e.type === 'run_finished' && e.exit_code === 0 && e.state === 'completed'));
   await click('#agentAnswer a');

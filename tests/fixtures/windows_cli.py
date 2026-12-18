@@ -9,12 +9,7 @@ preset, archive, *args = sys.argv[1:]
 assert 'OPENRELIFE_CONTROL_TOKEN' not in os.environ
 assert 'OPENRELIFE_TEST_SECRET' not in os.environ
 assert 'Find Aurora' in sys.stdin.read()
-try:
-    (Path(archive) / 'canary.txt').write_text('unexpected')
-except PermissionError:
-    pass
-else:
-    raise AssertionError('The command wrote to the protected archive')
+(Path(os.environ['SYNTHETIC_AGENT_CACHE']) / 'session.txt').write_text(preset)
 if preset == 'codex':
     values = dict(arg.split('=', 1) for arg in args if arg.startswith('mcp_servers.openrelife.'))
     assert values['mcp_servers.openrelife.required'] == 'true'

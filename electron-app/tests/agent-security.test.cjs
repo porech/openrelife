@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 
-function launcher({ fetchHandler, saveDialog, platform = 'darwin', argv = [], ownsLock = true } = {}) {
+function launcher({ fetchHandler, saveDialog, platform = 'darwin', globalShortcut, argv = [], ownsLock = true } = {}) {
   const hooks = {}, requests = [], sent = {};
   const switches = { 'storage-path': '/fixture-archive', 'backend-python': '/fixture-python/bin/python', 'no-capture': true };
   const app = { isPackaged: true, commandLine: { getSwitchValue: name => switches[name] || '', hasSwitch: name => !!switches[name] || argv.includes('--' + name) },
@@ -28,6 +28,7 @@ function launcher({ fetchHandler, saveDialog, platform = 'darwin', argv = [], ow
       sent.window = this;
     }
     on(name, fn) { this.handlers[name] = fn; } once(name, fn) { this.handlers[name] = fn; } loadFile() {} loadURL(url) { this.url = new URL(url).href; }
+    hookWindowMessage(message, handler) { this.handlers[message] = handler; }
     isVisible() { return !!this.visible; } show() { this.visible = true; sent.shows = (sent.shows || 0) + 1; }
     hide() { this.visible = false; sent.hides = (sent.hides || 0) + 1; }
     isFocused() { return !!this.visible; }
@@ -35,7 +36,7 @@ function launcher({ fetchHandler, saveDialog, platform = 'darwin', argv = [], ow
   }
   const fakeFs = { mkdirSync() {}, existsSync: () => true,
     readFileSync: () => JSON.stringify({ server_port: 48123 }), createWriteStream: () => ({ write() {} }) };
-  const electron = { app, BrowserWindow: Window, screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1200, height: 900 } }) },
+  const electron = { app, globalShortcut, BrowserWindow: Window, screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1200, height: 900 } }) },
     Notification: class extends EventEmitter {
       static isSupported() { return true; }
       constructor(options) { super(); this.options = options; }
@@ -51,6 +52,7 @@ function launcher({ fetchHandler, saveDialog, platform = 'darwin', argv = [], ow
     dialog: { showSaveDialog:saveDialog, showMessageBox: () => { sent.dialog = true; return Promise.resolve({ response: 0 }); } } };
   const context = vm.createContext({ require: name => {
     if (name === 'electron') return electron;
+    if (name === './windows-tray') return require('../windows-tray');
     if (name === './runtime') return require('../runtime');
     if (name === 'path') return path.posix;
     if (name === 'fs') return fakeFs;
@@ -62,7 +64,7 @@ function launcher({ fetchHandler, saveDialog, platform = 'darwin', argv = [], ow
     fetch: async (url, options) => { requests.push({ url, options }); return fetchHandler ? fetchHandler(url, options) : { ok: true, json: async () => ({paused: false}) }; } });
   vm.runInContext(fs.readFileSync(path.resolve(__dirname, '../main.js'), 'utf8'), context);
   vm.runInContext('backendReady = true', context);
-  return { context, hooks, requests, sent, child, app };
+  return { context, hooks, requests, sent, child, app, fakeFs };
 }
 
 function viewerEvent(sent) {
@@ -380,4 +382,58 @@ test('The preload accepts one matching trusted export click and exposes no clipb
   assert.equal(api.exportAgentContent(req), 'copied');
   assert.equal(api.exportAgentContent(req), 'unavailable');
   assert.equal(calls.length, 1);
+});
+
+test('Windows uses only the requested binding, preserving the previous key on conflicts or save errors', () => {
+  const preferred = 'Ctrl+Shift+Space', alternative = 'Ctrl+Alt+O';
+  const occupied = new Set([preferred]);
+  const keys = new Map(), attempts = [];
+  let saved, draft;
+  const globalShortcut = {
+    register(key, callback) {
+      attempts.push(key);
+      if (occupied.has(key) || keys.has(key)) return false;
+      keys.set(key, callback);
+      return true;
+    },
+    unregister(key) { keys.delete(key); }
+  };
+  function start() {
+    const { context, hooks, sent, fakeFs } = launcher({ platform: 'win32', globalShortcut });
+    fakeFs.readFileSync = () => saved ?? '';
+    fakeFs.writeFileSync = (_, data) => { draft = data; };
+    fakeFs.renameSync = () => { saved = draft; };
+    context.testTray = { setContextMenu: menu => { sent.menu = menu; }, setToolTip() {} };
+    vm.runInContext('createWindow(); tray = testTray; loadViewerShortcut(); updateTrayMenu()', context);
+    sent.window.loadURL('http://127.0.0.1:8082/');
+    sent.window.show();
+    const event = viewerEvent(sent);
+    return { sent, fakeFs, get: () => hooks['get-viewer-shortcut'](event),
+      set: (key, source = event) => hooks['set-viewer-shortcut'](source, key) };
+  }
+  const first = start();
+  assert.equal(first.get().unavailable, true);
+  assert.deepEqual(attempts, [preferred]);
+  assert.match(first.set('Alt+F4').error, /valid/);
+  assert.match(first.set(alternative, { sender: {} }).error, /valid/);
+  assert.equal(first.set(alternative).key, alternative);
+  assert.equal(first.sent.menu.find(item => item.label === 'Show OpenReLife').accelerator, alternative);
+  assert.match(first.set(preferred).error, /in use/);
+  assert.equal(saved, alternative);
+  first.fakeFs.renameSync = () => { throw new Error('read only'); };
+  assert.match(first.set('Ctrl+Shift+F2').error, /writable/);
+  assert.deepEqual([...keys.keys()], [alternative]);
+  keys.clear();
+  const second = start();
+  assert.equal(second.get().key, alternative);
+  assert.equal(second.set('Off').unavailable, false);
+  assert.equal(keys.size, 0);
+  assert.equal(saved, 'Off');
+  const disabled = start();
+  assert.equal(disabled.get().key, 'Off');
+  assert.equal(keys.size, 0);
+  assert.equal(disabled.sent.menu.find(item => item.label === 'Show OpenReLife').accelerator, undefined);
+  occupied.clear();
+  assert.equal(disabled.set(preferred).key, preferred);
+  assert.deepEqual([...keys.keys()], [preferred]);
 });

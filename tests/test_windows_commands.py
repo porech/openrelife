@@ -69,12 +69,58 @@ def test_remove_long_cli_log_path(tmp_path):
     assert not workspace.exists()
 
 
-def test_codex_explicit_exec_key_uses_disposable_home(monkeypatch, tmp_path):
-    profile, workspace = tmp_path / 'user', tmp_path / 'run'
-    monkeypatch.setenv('CODEX_HOME', str(profile))
-    monkeypatch.delenv('CODEX_API_KEY', raising=False)
-    assert windows_commands.environment('codex', workspace)['CODEX_HOME'] == str(profile)
+def test_installed_cli_inherits_user_environment_without_desktop_secrets(monkeypatch, tmp_path):
+    for name in ('CODEX_HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'OTHER_CLI_HOME', 'HOME', 'XDG_CACHE_HOME'):
+        monkeypatch.setenv(name, str(tmp_path / name))
     monkeypatch.setenv('CODEX_API_KEY', 'synthetic-only')
-    assert windows_commands.environment('codex', workspace)['CODEX_HOME'] == str(workspace)
-    assert 'CODEX_API_KEY' not in windows_commands.environment('claude', workspace)
-    assert 'CODEX_API_KEY' not in windows_commands.environment('custom', workspace)
+    monkeypatch.setenv('OPENRELIFE_CONTROL_TOKEN', 'desktop-only')
+    for hermes in (False, True):
+        env = windows_commands.environment(hermes=hermes)
+        for name in ('CODEX_HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'OTHER_CLI_HOME', 'HOME', 'XDG_CACHE_HOME'):
+            assert env[name] == str(tmp_path / name)
+        assert 'OPENRELIFE_CONTROL_TOKEN' not in env
+        assert ('CODEX_API_KEY' in env) != hermes
+
+
+def test_windows_hermes_accepts_single_question_flags_before_or_after_chat():
+    for args in (['--provider', 'custom', '-m', 'test-large', 'chat', '-q'],
+                 ['chat', '--provider', 'custom', '--model', 'test-large', '--query'],
+                 ['--provider', 'custom', '-m', 'test-large']):
+        assert windows_commands.hermes_options(args) == {'provider': 'custom', 'model': 'test-large'}
+    for args in (['-q', 'literal'], ['--api-key', 'secret'], ['--provider'], ['-m', '-q'],
+                 ['chat', '-m', 'one', '-m', 'two'], ['--base-url', 'https://other.invalid']):
+        with pytest.raises(ValueError):
+            windows_commands.hermes_options(args)
+    assert windows_commands.is_hermes_query(['hermes.exe', 'chat', '-q'])
+    assert not windows_commands.is_hermes_query(['other.exe', 'chat', '-q'])
+    assert not windows_commands.is_hermes_query(['hermes', 'chat', '-q', 'literal'])
+
+
+def test_hermes_windows_config_discovery_prefers_explicit_then_appdata(tmp_path, monkeypatch):
+    monkeypatch.delenv('HERMES_HOME', raising=False)
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    local = tmp_path / 'AppData/Local/hermes'
+    legacy = tmp_path / '.hermes'
+    monkeypatch.setenv('LOCALAPPDATA', str(local.parent))
+    local.mkdir(parents=True)
+    legacy.mkdir()
+    (legacy / 'config.yaml').touch()
+    assert windows_commands.hermes_home() == legacy
+    (local / 'config.yaml').touch()
+    assert windows_commands.hermes_home() == local
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'explicit'))
+    assert windows_commands.hermes_home() == tmp_path / 'explicit'
+
+
+def test_unlisted_npm_agent_does_not_require_a_preset(monkeypatch, tmp_path):
+    monkeypatch.setattr(windows_commands, 'search_path', lambda: [tmp_path])
+    (tmp_path / 'node.exe').touch()
+    shim = tmp_path / 'newagent.cmd'
+    entry = tmp_path / 'node_modules/@vendor/my-agent/cli.mjs'
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    shim.write_text(r'@"%_prog%" "%dp0%\node_modules\@vendor\my-agent\cli.mjs" %*')
+    assert windows_commands.resolve('newagent') == [str(tmp_path / 'node.exe'), str(entry)]
+    shim.write_text(r'@echo "%dp0%\node_modules\..\escape.js" %*')
+    (tmp_path / 'escape.js').touch()
+    assert not windows_commands.resolve('newagent')

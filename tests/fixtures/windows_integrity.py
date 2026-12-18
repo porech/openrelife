@@ -1,18 +1,16 @@
-"""Child and grandchild both exercise the mandatory integrity boundary."""
+"""Compare the CLI token to its parent without exposing account details in traces."""
+import json
+import os
 from pathlib import Path
-import subprocess
-import sys
 
-root = Path(sys.argv[1])
-canary = root / 'canary.txt'
-assert canary.read_text() == 'unchanged'
-Path('scratch.txt').write_text('allowed')
-for action in (lambda: canary.open('r+b'), lambda: (root / 'unexpected.txt').touch(), canary.unlink):
-    try:
-        action()
-    except PermissionError:
-        continue
-    raise AssertionError('Unexpected archive write access')
-print('write denied', flush=True)
-if len(sys.argv) == 2:
-    subprocess.run([sys.executable, '-I', '-B', __file__, str(root), 'child'], check=True)
+import win32api
+import win32con
+import win32security as security
+
+token = security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+try:
+    print(json.dumps([security.ConvertSidToStringSid(security.GetTokenInformation(token, field)[0])
+                      for field in (security.TokenUser, security.TokenIntegrityLevel)]))
+finally:
+    token.Close()
+(Path(os.environ['SYNTHETIC_AGENT_CACHE']) / 'session.txt').write_text('allowed')
