@@ -14,7 +14,11 @@ run(process.execPath, 'electron-app/scripts/download-uv.js', target);
 run(uv, 'sync', '--locked', '--python', '3.11', ...(windows ? ['--extra', 'windows'] : []));
 // Keep independent evidence from slow native runners even when a check fails.
 for (const command of [
-  [process.execPath, '--test', 'electron-app/tests/agent-security.test.cjs', 'electron-app/tests/runtime.test.cjs'],
+  [process.execPath, '--test',
+    'electron-app/tests/agent-security.test.cjs',
+    'electron-app/tests/runtime.test.cjs',
+    'electron-app/tests/agent-gestures.test.cjs',
+  ],
   [process.execPath, 'electron-app/tests/backend-smoke.cjs'],
   [python, '-m', 'pytest', 'tests', windows ? '-v' : '-q', '--junitxml=reports/pytest.xml'],
 ]) {

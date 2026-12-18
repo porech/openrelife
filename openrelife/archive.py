@@ -40,6 +40,26 @@ def bounded(value, default, maximum):
     return value
 
 
+def _terms(filters):
+    return [term for term in (filters.get('text_contains'), *(filters.get('terms_any') or [])) if term]
+
+
+def _excerpt(row, terms, width=400):
+    """Show an actual matching passage, even if the preferred OCR missed it."""
+    texts = [row['ai_text'] or '', row['text'] or '']
+    if not terms:
+        return (texts[0] or texts[1])[:width]
+    for text in texts:
+        lower = text.lower()
+        for term in terms:
+            index = lower.find(term.lower())
+            if index >= 0:
+                width = max(width, len(term))
+                start = max(0, min(index - (width - len(term)) // 2, len(text) - width))
+                return text[start:start + width]
+    return (texts[0] or texts[1])[:width]
+
+
 class Archive:
     def __init__(self, storage):
         self.storage = Path(storage).expanduser().resolve()
@@ -63,7 +83,7 @@ class Archive:
             clauses.append('app IN (' + ','.join('?' for _ in apps) + ')'); args.extend(apps)
         for field, value in [('title', title_contains), ("COALESCE(text,'') || ' ' || COALESCE(ai_text,'')", text_contains)]:
             if value:
-                if len(str(value)) > 500:
+                if not isinstance(value, str) or len(value) > 500:
                     raise ValueError('Filter text is too long')
                 clauses.append(f'instr(lower({field}),lower(?)) > 0'); args.append(value)
         if terms_any:
@@ -83,11 +103,11 @@ class Archive:
             args.extend(int(value) for value in frame_ids)
         return (' WHERE ' + ' AND '.join(clauses) if clauses else ''), args
 
-    def _metadata(self, row):
+    def _metadata(self, row, terms=()):
         return {'frame_id': str(row['timestamp']), 'timestamp': row['timestamp'],
                 'captured_at': iso(row['timestamp']), 'app': row['app'], 'title': row['title'],
                 'ocr_state': 'pending' if row['text'] is None else ('ready' if row['text'] else 'empty'),
-                'snippet': (row['ai_text'] or row['text'] or '')[:400],
+                'snippet': _excerpt(row, terms),
                 'image_available': (self.images / f"{row['timestamp']}.webp").is_file(),
                 'citation': f"openrelife://frame/{row['timestamp']}"}
 
@@ -100,6 +120,54 @@ class Archive:
                 'local_timezone': str(datetime.now().astimezone().tzinfo),
                 'note': 'Capture gaps and pending OCR are not proof that an event did not happen.'}
 
+    def activity_summary(self, since, until, gap_seconds=30, limit=20):
+        """Estimate app time from adjacent samples, without exporting a screen history."""
+        start, end = instant(since), instant(until)
+        if (start is None or end is None or not 0 <= start < end <= 253402300799999999
+                or end - start > 31 * 86_400_000_000):
+            raise ValueError('Provide an increasing date range of at most 31 days')
+        gap = bounded(gap_seconds, 30, 180) * 1_000_000
+        limit = bounded(limit, 20, 50)
+        # Compare the complete timeline, never just the matching app's rows.
+        totals = {}
+        previous = None
+        observed = transitions = gaps = gap_count = frames = 0
+        with database._connect() as conn:
+            for stamp, app in conn.execute(
+                    'SELECT timestamp,app FROM entries WHERE timestamp BETWEEN ? AND ? ORDER BY timestamp',
+                    (start, end)):
+                frames += 1
+                if previous is not None:
+                    first, prior = previous
+                    delta = stamp - first
+                    if delta > gap:
+                        gaps += delta
+                        gap_count += 1
+                    elif not app or app == 'Unknown App' or app != prior:
+                        transitions += delta
+                    else:
+                        observed += delta
+                        item = totals.setdefault(app, {'duration': 0, 'sample': [str(first), str(stamp)]})
+                        item['duration'] += delta
+                previous = stamp, app
+
+        ranked = sorted(totals.items(), key=lambda row: -row[1]['duration'])[:limit]
+        return {
+            'since': str(start), 'until': str(end), 'sample_count': frames,
+            'gap_seconds': gap // 1_000_000, 'gap_count': gap_count, 'excluded_gap_seconds': gaps / 1e6,
+            'transition_or_unknown_seconds': transitions / 1e6,
+            'outside_samples_seconds': (end - start - observed - transitions - gaps) / 1e6,
+            'observed_seconds': observed / 1e6,
+            'apps': [{'app': app, 'seconds': item['duration'] / 1e6,
+                      'share_percent': round(100 * item['duration'] / observed, 2),
+                      'sample_frame_ids': item['sample']} for app, item in ranked],
+            'other_seconds': (observed - sum(item['duration'] for _, item in ranked)) / 1e6,
+            'measurement': 'foreground_only',
+            'note': 'Estimated foreground time from adjacent same-app captures only. Shares use observed_seconds. '
+                    'Background work is not measured. Idle or unchanged screens can leave gaps. '
+                    'Gaps, transitions and unsampled time are excluded. This does not measure active use.',
+        }
+
     def find_frames(self, limit=50, offset=0, **filters):
         limit = bounded(limit, 50, 200); offset = int(offset)
         if offset < 0 or offset > 1_000_000:
@@ -108,10 +176,97 @@ class Archive:
         with database._connect() as conn:
             conn.row_factory = sqlite3.Row
             total = conn.execute('SELECT COUNT(*) FROM entries' + where, args).fetchone()[0]
-            rows = conn.execute('SELECT timestamp,app,title,substr(text,1,400) AS text,substr(ai_text,1,400) AS ai_text FROM entries' + where + ' ORDER BY timestamp DESC LIMIT ? OFFSET ?', [*args, limit, offset]).fetchall()
-        return {'frames': [self._metadata(row) for row in rows], 'total': total, 'offset': offset,
-                'next_offset': offset + len(rows) if offset + len(rows) < total else None,
+            terms = _terms(filters)
+            columns = 'text,ai_text' if terms else 'substr(text,1,400) AS text,substr(ai_text,1,400) AS ai_text'
+            rows = conn.execute(f'SELECT timestamp,app,title,{columns} FROM entries' + where
+                                + ' ORDER BY timestamp DESC LIMIT ? OFFSET ?', [*args, limit, offset])
+            frames = [self._metadata(row, terms) for row in rows]
+        return {'frames': frames, 'total': total, 'offset': offset,
+                'next_offset': offset + len(frames) if offset + len(frames) < total else None,
                 'filters': filters}
+
+    def search_moments(self, limit=40, offset=0, gap_seconds=180, **filters):
+        """Rank a bounded page, collapsing consecutive repeated text without inferring visual identity."""
+        limit = bounded(limit, 40, 100)
+        offset = int(offset)
+        if not 0 <= offset <= 1_000_000:
+            raise ValueError('Invalid pagination offset')
+        gap = bounded(gap_seconds, 180, 3600) * 1_000_000
+        where, args = self._where(**filters)
+        terms = _terms(filters)
+        title_terms = [term.lower() for term in (filters.get('terms_any') or [])]
+        since = instant(filters.get('since'))
+        # A filtered-out app or nonmatch must break a group without creating a
+        # spurious capture gap. Look up the actual predecessor by timestamp.
+        sql = ('SELECT timestamp,app,title,text,ai_text,'
+               '(SELECT MAX(p.timestamp) FROM entries AS p WHERE p.timestamp < e.timestamp) AS prior '
+               'FROM entries AS e' + where + ' ORDER BY timestamp DESC LIMIT ? OFFSET ?')
+        frames = []
+        previous_key = prior = None
+        count = 0
+        ocr_counts = {'pending': 0, 'empty': 0, 'ready': 0}
+        with database._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            for row in conn.execute(sql, [*args, limit + 1, offset]):
+                if count == limit:
+                    next_offset = offset + count
+                    break
+                count += 1
+                stamp = row['timestamp']
+                text = row['text'] or ''
+                ai_text = row['ai_text'] or ''
+                key = (row['app'], row['title'], ' '.join(text.split()), ' '.join(ai_text.split()))
+                if (prior == stamp and key == previous_key and key[2]
+                        and frames[-1]['timestamp'] - stamp <= gap):
+                    frames[-1].setdefault('frame_ids', [frames[-1]['frame_id']]).append(str(stamp))
+                else:
+                    item = self._metadata(row, terms)
+                    title = (row['title'] or '').lower()
+                    combined = (text + ' ' + ai_text).lower()
+                    item['score'] = sum(2 * (term in title) + (term in combined) for term in title_terms)
+                    frames.append(item)
+                ocr_counts[frames[-1]['ocr_state']] += 1
+                previous_key = key
+                prior = row['prior']
+                if prior is not None and (since is None or prior >= since) and stamp - prior > gap:
+                    frames[-1]['gap_before_seconds'] = round((stamp - prior) / 1e6, 3)
+            else:
+                next_offset = None
+        frames.sort(key=lambda hit: hit['score'], reverse=True)
+        return {'frames': frames, 'count': count, 'offset': offset, 'next_offset': next_offset,
+                'identical_images': self._identical_images(frames), 'page_ocr_counts': ocr_counts,
+                'filters': filters, 'gap_seconds': gap // 1_000_000,
+                'note': 'Page ranked by term hits, title weighted twice. frame_ids share OCR, not necessarily visuals. '
+                        'Load one image per identical_images set. OCR counts are for this page only.'}
+
+    def _identical_images(self, frames):
+        """Check exact file content only on size collisions, with a bounded local I/O budget."""
+        by_size = {}
+        for frame in frames:
+            for stamp in frame.get('frame_ids', [frame['frame_id']]):
+                path = self.images / f'{stamp}.webp'
+                try:
+                    if path.is_file() and not path.is_symlink():
+                        by_size.setdefault(path.stat().st_size, []).append((stamp, path))
+                except OSError:
+                    continue
+        budget = 16 * 1024 * 1024
+        by_digest = {}
+        for size, entries in by_size.items():
+            if size <= 0 or len(entries) < 2:
+                continue
+            for stamp, path in entries:
+                if size + 1 > budget:
+                    break
+                budget -= size + 1
+                try:
+                    with path.open('rb') as stream:
+                        data = stream.read(size + 1)
+                except OSError:
+                    continue
+                if len(data) == size:
+                    by_digest.setdefault(hashlib.sha256(data).digest(), []).append(stamp)
+        return [group for group in by_digest.values() if len(group) > 1]
 
     def read_frames(self, frame_ids, text_offset=0, text_limit=12000):
         if not frame_ids or len(frame_ids) > 10:
@@ -133,11 +288,11 @@ class Archive:
         return {'frames': results, 'missing': [str(value) for value in frame_ids if str(value) not in {row['frame_id'] for row in results}]}
 
     def semantic_search(self, query, since=None, until=None, app=None, limit=30, offset=0):
-        from openrelife.nlp import get_embedding
+        from openrelife.nlp import get_query_embedding
         limit = bounded(limit, 30, 100); offset = int(offset)
         if not query or len(query) > 2000 or offset < 0:
             raise ValueError('Provide a query and valid pagination')
-        result = database.search_entries_streaming(get_embedding(query), query_text=query,
+        result = database.search_entries_streaming(get_query_embedding(query), query_text=query,
             since=instant(since), until=instant(until), app=app, limit=limit, offset=offset)
         identifiers = [row['timestamp'] for row in result['results']]
         metadata = self.find_frames(frame_ids=identifiers, limit=200)
@@ -307,7 +462,20 @@ class Archive:
                 manifest.update(deleted_at=time.time(), frames=[], reason='')
                 target = self.selections / f'{selection_id}.json'
                 temporary = target.with_suffix('.tmp')
-                with temporary.open('w') as stream:
-                    os.chmod(temporary, 0o600); json.dump(manifest, stream)
-                os.replace(temporary, target)
+                try:
+                    with temporary.open('w') as stream:
+                        os.chmod(temporary, 0o600); json.dump(manifest, stream)
+                    # On Windows a reader can briefly block replacement of the
+                    # manifest. Never replay the confirmed deletion itself.
+                    for attempt in range(6):
+                        try:
+                            os.replace(temporary, target)
+                            break
+                        except OSError as error:
+                            if getattr(error, 'winerror', None) not in (5, 32, 33) or attempt == 5:
+                                raise
+                            time.sleep(0.02 * 2 ** attempt)
+                except OSError as error:
+                    result['complete'] = False
+                    errors.append({'error': f'Could not finalize selection: {error}'})
             return result

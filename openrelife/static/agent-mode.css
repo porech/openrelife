@@ -1,0 +1,44 @@
+/* Keep the search affordance in the same position for keyboard and mouse users. */
+.search-wrapper #searchClear { padding:0; border:none; background:none; line-height:0; }
+.search-wrapper .search-input {
+  width:min(620px, calc(100vw - 230px));
+  padding-right:118px;
+}
+.search-wrapper .search-agent-button {
+  background:#bcb0fa; color:#211937; border:0; border-radius:9px;
+  padding:7px 10px; font-size:12px;
+}
+.search-wrapper .search-agent-button:hover { background:#d7cfff; }
+#agentPanel #agentDeep {
+  display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:6px 10px;
+  font:500 12px/1.35 -apple-system,BlinkMacSystemFont,sans-serif;
+  border-radius:20px; color:#c6c4d5; border:1px solid #ffffff24; background:transparent;
+}
+#agentPanel #agentDeep { margin-right:auto; }
+#agentPanel #agentDeep:enabled:hover { background:#b9a2ff13; border-color:#c3b9ff66; color:#e7e1ff; }
+#agentPanel #agentDeep[aria-pressed="true"] { color:#e1dbff; border-color:#b69cff9c; background:#9980ff33; opacity:1; }
+#agentPanel[data-state="running"] .is-running #agentDeep[aria-pressed="true"] {
+  animation:agent-pulse 2s ease-in-out infinite;
+}
+@keyframes agent-pulse {
+  0%,100% { box-shadow:0 0 4px #a284ff33; }
+  50% { box-shadow:0 0 14px #9d7cff88; }
+}
+@media(prefers-reduced-motion:reduce) { #agentPanel #agentDeep { animation:none !important; } }
+[data-part="agentCoverage"] { font-size:12px; line-height:1.55; margin:10px 0; }
+@media(max-width:750px) {
+  body .search-container { left:12px; right:110px; transform:none; top:22px; }
+  .search-wrapper .search-input { width:100%; padding-right:106px; }
+  .search-wrapper .search-agent-button { right:32px; padding:6px; }
+  body .action-cluster { right:12px; }
+}
+@media(max-width:600px) {
+  body .search-container { right:64px; }
+  body .action-btn { width:38px; padding:0; }
+  body .action-btn span { display:none; }
+}
+@media(max-width:480px) {
+  body .action-cluster { top:22px; }
+  .search-wrapper .search-input { padding-left:11px; font-size:12px; }
+  .search-wrapper .search-agent-button { right:36px; }
+}

@@ -57,12 +57,23 @@ node ci/test.cjs
 ```
 
 This downloads the host's verified uv binary, syncs the project's Python 3.11
-environment from the lockfile and runs the launcher tests, synthetic backend
-test, an MCP stdio read and Python tests. Use a fresh checkout. The command updates `.venv`.
-On macOS, run the additional DOM and command sandbox tests:
+environment from the lockfile and runs the launcher and viewer gesture tests,
+synthetic backend test, an MCP stdio read and Python tests. Use a fresh checkout.
+The command updates `.venv`.
+
+Both Linux CI jobs also check agent-generated markup, interactions and the
+examples in `docs/AGENT_VISUALS.md`. These tests use jsdom and need no native
+canvas build.
 
 ```sh
-npm ci --prefix electron-app --ignore-scripts
+npm ci --prefix electron-app --ignore-scripts --no-audit --no-fund
+node --test electron-app/tests/agent-visual.test.cjs
+```
+
+On macOS, run the same npm install step before rebuilding canvas for the
+additional DOM and command sandbox tests.
+
+```sh
 npm rebuild --prefix electron-app canvas
 node --test electron-app/tests/agents.test.cjs
 ```
@@ -116,7 +127,9 @@ Only exercise recording with synthetic content in an exclusive session.
 Confirm quit releases the port. Record OS, architecture, digest, timings and
 the result. Keep screenshots, logs and passwords out of Git and CI artifacts.
 The first install needs network access for Python and model dependencies.
-Local agent command execution remains restricted to macOS.
+On Windows, test installed agents on a synthetic archive before shipping.
+Verify the archive write guard, cancellation and the copied MCP settings
+for JSON clients, PowerShell and Command Prompt.
 
 ## Rehearse and publish on GitHub
 
@@ -187,7 +200,6 @@ Exercise OCR with disabled recognition first, then enable it on a pending
 synthetic frame. A cold Windows CPU worker has a ten-minute minimum timeout
 budget. Verify that the viewer responds during inference and that the frame
 is searchable over MCP after restarting the app. A zero embedding only
-qualifies text search. Keep Windows local
-commands disabled in the preview. Require the [synthetic isolation test](AGENT_INTEGRATION.md#windows-isolation-qualification)
-and the packaged rejection check. Qualify real CLI clients and storage ACLs
-separately before enabling execution.
+qualifies text search. Run the [Windows isolation and packaged Hermes checks](AGENT_INTEGRATION.md#windows-isolation-qualification).
+Verify that cancellation and timeout stop the process tree. Keep the packaged
+rejection check for unsupported commands.

@@ -6,13 +6,13 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 
-function launcher({ fetchHandler, platform = 'darwin', argv = [], ownsLock = true } = {}) {
+function launcher({ fetchHandler, saveDialog, platform = 'darwin', argv = [], ownsLock = true } = {}) {
   const hooks = {}, requests = [], sent = {};
   const switches = { 'storage-path': '/fixture-archive', 'backend-python': '/fixture-python/bin/python', 'no-capture': true };
   const app = { isPackaged: true, commandLine: { getSwitchValue: name => switches[name] || '', hasSwitch: name => !!switches[name] || argv.includes('--' + name) },
     isReady: () => true, requestSingleInstanceLock: () => ownsLock,
     quit() { sent.quit = true; },
-    setName() {}, setPath() {}, getPath: name => name === 'home' ? '/fixture-home' : '/fixture-archive',
+    setName() {}, setPath() {}, getPath: name => ({home:'/fixture-home', downloads:'/custom/Downloads'}[name] || '/fixture-archive'),
     whenReady: () => ({ then() {} }), on: (name, callback) => { hooks[name] = callback; },
     dock: { isVisible: () => true }, focus() {} };
   const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
@@ -21,7 +21,7 @@ function launcher({ fetchHandler, platform = 'darwin', argv = [], ownsLock = tru
   class Window {
     constructor() {
       this.handlers = {};
-      this.webContents = { id: 17, session: { webRequest: { onBeforeSendHeaders: (_, callback) => { sent.interceptor = callback; } } },
+      this.webContents = { id: 17, mainFrame: {}, session: { webRequest: { onBeforeSendHeaders: (_, callback) => { sent.interceptor = callback; } } },
         getURL: () => this.url || 'file://loading.html', isLoadingMainFrame: () => false,
         on: (name, callback) => { this.handlers[name] = callback; }, setWindowOpenHandler: callback => { sent.openHandler = callback; },
         send: (channel, value) => { (sent.ipc ||= []).push({ channel, value }); } };
@@ -30,15 +30,25 @@ function launcher({ fetchHandler, platform = 'darwin', argv = [], ownsLock = tru
     on(name, fn) { this.handlers[name] = fn; } once(name, fn) { this.handlers[name] = fn; } loadFile() {} loadURL(url) { this.url = new URL(url).href; }
     isVisible() { return !!this.visible; } show() { this.visible = true; sent.shows = (sent.shows || 0) + 1; }
     hide() { this.visible = false; sent.hides = (sent.hides || 0) + 1; }
+    isFocused() { return !!this.visible; }
     focus() {} setFullScreen(value) { sent.fullscreen = value; } setSimpleFullScreen() {} setVisibleOnAllWorkspaces() {}
   }
   const fakeFs = { mkdirSync() {}, existsSync: () => true,
     readFileSync: () => JSON.stringify({ server_port: 48123 }), createWriteStream: () => ({ write() {} }) };
   const electron = { app, BrowserWindow: Window, screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1200, height: 900 } }) },
+    Notification: class extends EventEmitter {
+      static isSupported() { return true; }
+      constructor(options) { super(); this.options = options; }
+      show() {
+        if (sent.denied) throw new Error('Permission denied');
+        (sent.notifications ||= []).push(this);
+      }
+    },
     ipcMain: { handle: (channel, callback) => { hooks[channel] = callback; } },
     Menu: { buildFromTemplate: template => template, setApplicationMenu: menu => { sent.applicationMenu = menu; } },
     systemPreferences: { getMediaAccessStatus: () => 'granted' }, desktopCapturer: { getSources: async () => [] },
-    dialog: { showMessageBox: () => { sent.dialog = true; return Promise.resolve({ response: 0 }); } } };
+    clipboard: { writeText: value => { sent.copied = value; } },
+    dialog: { showSaveDialog:saveDialog, showMessageBox: () => { sent.dialog = true; return Promise.resolve({ response: 0 }); } } };
   const context = vm.createContext({ require: name => {
     if (name === 'electron') return electron;
     if (name === './runtime') return require('../runtime');
@@ -48,12 +58,88 @@ function launcher({ fetchHandler, platform = 'darwin', argv = [], ownsLock = tru
       spawn: (command, args, options) => { sent.spawn = { command, args, options }; return child; } };
     return require(name);
   }, console: { log() {}, error() {}, warn() {} }, process: { platform, argv: ['OpenReLife.exe', ...argv], arch: 'arm64', env: { PATH: '/usr/bin' }, resourcesPath: '/bundle' },
-    __dirname: path.resolve(__dirname, '..'), Headers, URL, AbortSignal, setTimeout, clearTimeout,
+    __dirname: path.resolve(__dirname, '..'), Buffer, Uint8Array, Headers, URL, AbortSignal, setTimeout, clearTimeout,
     fetch: async (url, options) => { requests.push({ url, options }); return fetchHandler ? fetchHandler(url, options) : { ok: true, json: async () => ({paused: false}) }; } });
   vm.runInContext(fs.readFileSync(path.resolve(__dirname, '../main.js'), 'utf8'), context);
   vm.runInContext('backendReady = true', context);
   return { context, hooks, requests, sent, child, app };
 }
+
+function viewerEvent(sent) {
+  return { sender: sent.window.webContents, senderFrame: sent.window.webContents.mainFrame };
+}
+
+test('Agent notifications are private, deduplicated and click targets the exact hidden session', async () => {
+  const { context, hooks, sent } = launcher({ fetchHandler: url => ({
+    ok: true, json: async () => ({ run_id: url.split('/').pop(), state: 'completed', title: 'Secret' })
+  }) });
+  vm.runInContext('updateServerConfig();createWindow()', context);
+  await new Promise(resolve => setImmediate(resolve));
+  const run = 'a'.repeat(32), second = 'b'.repeat(32);
+  const event = viewerEvent(sent);
+  const notify = hooks['notify-agent-finished'];
+  assert.equal(await notify(event, '../settings'), false);
+  assert.equal(await notify({ ...event, senderFrame: {} }, run), false);
+  assert.equal(await notify({ ...event, sender: {} }, run), false);
+  assert.equal(await notify(event, run), true);
+  assert.equal(await notify(event, run), false);
+  assert.equal(await notify(event, second), true);
+  assert.equal(sent.notifications.length, 2);
+  assert.equal(sent.notifications[0].options.title, 'OpenReLife');
+  assert.equal(sent.notifications[0].options.body.includes('Secret'), false);
+  assert.equal(sent.shows, undefined);
+  sent.notifications[0].emit('click');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.shows, 1);
+  assert.equal(sent.ipc.at(-1).channel, 'open-agent-run');
+  assert.equal(sent.ipc.at(-1).value, run);
+  sent.notifications[1].emit('click');
+  assert.equal(sent.ipc.at(-1).value, second);
+  assert.equal(sent.shows, 1);
+});
+
+test('Unavailable, deleted and unfinished runs cannot send notifications', async () => {
+  let active;
+  const { context, hooks, sent } = launcher({ fetchHandler: url => {
+    if (!url.includes('/api/agent/runs')) return { ok: true };
+    return { ok: Boolean(active), json: async () => active };
+  } });
+  vm.runInContext('updateServerConfig();createWindow()', context);
+  await new Promise(resolve => setImmediate(resolve));
+  const notify = hooks['notify-agent-finished'];
+  const run_id = 'c'.repeat(32);
+  for (active of [null, { run_id, state: 'running' }, { run_id, state: 'purged' },
+                  { run_id, state: 'completed', external: true }, { run_id: 'other', state: 'completed' }]) {
+    assert.equal(await notify(viewerEvent(sent), run_id), false);
+  }
+  active = { run_id, state: 'completed' };
+  sent.denied = true;
+  assert.equal(await notify(viewerEvent(sent), run_id), false);
+  assert.equal(sent.notifications, undefined);
+  sent.denied = false;
+  active = { run_id, state: 'timed_out', error: 'Do not expose command errors' };
+  assert.equal(await notify(viewerEvent(sent), run_id), true);
+  assert.equal(sent.notifications[0].options.body, 'AI search could not finish. Click to review the session.');
+});
+
+test('Hidden viewer receives background ticks only while watching agent work', async () => {
+  const { context, hooks, sent } = launcher();
+  let tick;
+  context.setInterval = fn => { tick = fn; return 123; };
+  context.clearInterval = () => { tick = null; };
+  vm.runInContext('updateServerConfig();createWindow()', context);
+  await new Promise(resolve => setImmediate(resolve));
+  const watch = hooks['watch-agent-runs'];
+  assert.equal(watch(viewerEvent(sent), true), true);
+  tick();
+  assert.equal(sent.ipc.at(-1).channel, 'agent-tick');
+  sent.window.visible = true;
+  const count = sent.ipc.length;
+  tick();
+  assert.equal(sent.ipc.length, count);
+  watch(viewerEvent(sent), false);
+  assert.equal(tick, null);
+});
 
 test('Private control capability travels on a pipe and stays on the owned WebView', async () => {
   const { context, sent, requests, child } = launcher();
@@ -225,4 +311,73 @@ test('Windows cold startup defers viewer protection and frame delivery until bac
   assert.equal(sent.shows, 1);
   assert.equal(requests.filter(r => r.url.endsWith('/api/viewer-open')).length, 1);
   assert.deepEqual(sent.ipc.map(m => m.channel), ['reset-ui', 'open-frame']);
+});
+
+test('Exports reject foreign viewers, unobserved frames and unconfirmed or changed snippets', async () => {
+  const runId = 'c'.repeat(32);
+  const run = { run_id:runId, state:'completed', answer:'Original **answer**',
+    exports:[{action:'copy', target:'text', text:'Exact snippet'}], evidence_frame_ids:['1797238805000000'] };
+  const sheets = [];
+  const { context, hooks, sent, requests } = launcher({
+    fetchHandler: async url => url.includes('/api/frames/') ? {
+      ok:true, headers:{ get:() => 'image/png' },
+      arrayBuffer:async () => {
+        run.state = 'purged';
+        return Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001','hex');
+      },
+    } : {ok:true, json:async () => run},
+    saveDialog: (owner, options) => { sheets.push(options); return { canceled:true }; }
+  });
+  vm.runInContext('updateServerConfig();createWindow()', context);
+  await new Promise(resolve => setImmediate(resolve));
+  const event = viewerEvent(sent);
+  const send = hooks['agent-export'];
+  const req = { action:'copy', target:'answer', runId };
+  assert.equal(await send(event, req), 'unavailable', 'Hidden window');
+  sent.window.show();
+  assert.equal(await send({...event, senderFrame:{}}, req), 'unavailable');
+  assert.equal(await send(event, {...req, action:'read'}), 'unavailable');
+  assert.equal(await send(event, {...req, runId:'../settings'}), 'unavailable');
+  assert.equal(await send(event, {...req, target:'screenshot', frameId:'1797238805000001'}), 'unavailable');
+  assert.equal(requests.some(r => r.url.includes('/api/frames/')), false);
+  assert.equal(await send(event, {...req, target:'text', text:'Forged'}), 'unavailable');
+  assert.equal(await send(event, {...req, proposal:0}), 'unavailable');
+  assert.equal(await send(event, {...req, target:'text', proposal:0, action:'save'}), 'unavailable');
+  assert.equal(sent.copied, undefined);
+  assert.equal(sheets.length, 0);
+  assert.equal(await send(event, {...req, target:'text', proposal:0, text:'Forged'}), 'copied');
+  assert.equal(sent.copied, 'Exact snippet');
+  assert.equal(await send(event, {...req, action:'save', path:'forged.md'}), 'cancelled');
+  assert.equal(sheets[0].defaultPath, path.posix.join('/custom/Downloads', 'OpenReLife-answer-cccccccc.md'));
+  const before = requests.length;
+  assert.equal(await send(event, {...req, target:'screenshot', frameId:'1797238805000000'}), 'unavailable');
+  assert.equal(run.state, 'purged');
+  assert.equal(requests.length - before, 3, 'Recheck the conversation after receiving the PNG');
+  assert.equal(await send(event, req), 'unavailable');
+  assert.equal(sent.copied, 'Exact snippet');
+});
+
+test('The preload accepts one matching trusted export click and exposes no clipboard reader', async () => {
+  let api, click;
+  const calls = [];
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../preload.js'), 'utf8'), {
+    performance:{ now: () => 10 },
+    window:{ addEventListener(type, cb) { if (type === 'click') click = cb; } },
+    require: () => ({
+      contextBridge:{ exposeInMainWorld(name, value) { api = value; } },
+      ipcRenderer:{ invoke: (...args) => { calls.push(args); return 'copied'; } }
+    })
+  });
+  const button = { isConnected:true, dataset:{exportAction:'copy',exportTarget:'answer',exportRun:'x'} };
+  const trigger = isTrusted => click({isTrusted, target:{closest: () => button}});
+  const req = {action:'copy',target:'answer',runId:'x'};
+  assert.equal(Object.keys(api).some(name => /read|paste/i.test(name)), false);
+  trigger(false);
+  assert.equal(api.exportAgentContent(req), 'unavailable');
+  trigger(true);
+  assert.equal(api.exportAgentContent({...req, target:'text'}), 'unavailable');
+  trigger(true);
+  assert.equal(api.exportAgentContent(req), 'copied');
+  assert.equal(api.exportAgentContent(req), 'unavailable');
+  assert.equal(calls.length, 1);
 });

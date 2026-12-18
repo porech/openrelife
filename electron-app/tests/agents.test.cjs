@@ -60,7 +60,7 @@ after(async () => {
   fs.writeFileSync(output, JSON.stringify({ artifact_directory: root, native_visual_test: false }, null, 2));
 });
 
-async function page({ loadPreferences = true, electronAPI } = {}) {
+async function page({ loadPreferences = true, firstUse = false, electronAPI } = {}) {
   const response = await fetch(base + '/', { headers: { 'X-OpenReLife-Control': control } });
   assert.equal(response.status, 200);
   const html = await response.text();
@@ -80,11 +80,17 @@ async function page({ loadPreferences = true, electronAPI } = {}) {
   win.confirm = () => false;
   win.scrollTo = () => {};
   win.HTMLElement.prototype.scrollIntoView = () => {};
+  win.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  win.HTMLDialogElement.prototype.close = function () { this.open = false; };
   const inline = [...win.document.querySelectorAll('script:not([src])')].map(script => script.textContent).join('\n');
   const scripts = [inline];
   for (const script of win.document.querySelectorAll('script[src^="/assets/"]')) {
     const content = await fetch(base + script.getAttribute('src'), { headers: { 'X-OpenReLife-Control': control } }).then(result => result.text());
-    scripts.push(content);
+    // Existing session tests switch synthetic commands via the control API.
+    // The setup flow itself is exercised against the backend below and in Electron.
+    if (!firstUse && script.src.endsWith('/agent-setup.js')) {
+      scripts.push(content, 'window.openrelifeAgentSetup = () => ({ready:() => true, reset() {}});');
+    } else scripts.push(content);
   }
   // A single eval preserves the shared global lexical scope of browser scripts.
   win.eval(scripts.join('\n'));
@@ -453,7 +459,7 @@ test('Command+Enter and AI button use saved command; Markdown and previews stay 
   const event = new win.KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true, cancelable: true });
   doc.getElementById('searchInput').dispatchEvent(event);
   assert.equal(event.defaultPrevented, true);
-  await until(() => doc.getElementById('agentState').textContent.startsWith('completed'), 20000);
+  await until(() => doc.getElementById('agentPanel').dataset.state === 'completed', 20000);
   assert.match(doc.getElementById('agentAnswer').textContent, /Fixture/);
   assert.match(doc.getElementById('agentAnswer').textContent, /No archive tools were used/);
   assert.equal(doc.querySelector('#agentAnswer strong').textContent, 'Bold');
@@ -464,6 +470,31 @@ test('Command+Enter and AI button use saved command; Markdown and previews stay 
   assert.equal(doc.querySelector('#agentAnswer img'), null);
   assert.equal(doc.querySelector('#agentAnswer script'), null);
   assert.equal(win.compromised, undefined);
+  assert.equal(doc.querySelectorAll('#agentAnswer a').length, 0, 'Unobserved IDs cannot authorize previews');
+  doc.getElementById('agentClose').click();
+  assert.equal(doc.getElementById('searchInput').placeholder, 'Search your history…');
+  assert.equal(doc.getElementById('agentOpen').textContent, 'Ask AI');
+  assert.equal(doc.getElementById('agentOpen').parentElement.id, 'searchWrapper');
+  const priorRun = doc.getElementById('agentTraceDownload').href;
+  const withEvidence = `import json,os,urllib.request; connection=json.load(open(os.environ['OPENRELIFE_CONNECTION'])); request=urllib.request.Request(connection['url']+'/api/agent/tools',data=json.dumps({'tool':'find_frames','arguments':{'frame_ids':[${JSON.stringify(manifest.identifiers.meeting_first)}]}}).encode(),headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['OPENRELIFE_RUN_TOKEN']}); json.load(urllib.request.urlopen(request)); print(json.dumps({'answer':${JSON.stringify(answer)}}))`;
+  doc.getElementById('agentCommand').value = `${JSON.stringify(python)} -c ${JSON.stringify(withEvidence)}`;
+  await saveAgentSettings(win, doc);
+  await until(async () => (await api('/api/agent/settings')).command.includes('urllib.request'));
+  doc.getElementById('searchInput').value = 'Synthetic AI button query';
+  doc.getElementById('agentOpen').click();
+  await until(() => doc.getElementById('agentTraceDownload').href !== priorRun && doc.getElementById('agentPanel').dataset.state === 'completed', 20000);
+  assert.equal(doc.getElementById('agentQuestion').value, 'Synthetic AI button query');
+  assert.equal(doc.getElementById('agentPanel').hidden, false);
+  const evidence = doc.querySelector('#agentEvidence a');
+  assert.ok(evidence);
+  evidence.dispatchEvent(new win.MouseEvent('mouseenter'));
+  await until(() => !doc.getElementById('agentFramePreview').hidden);
+  assert.match(doc.querySelector('#agentFramePreview img').src, new RegExp(manifest.identifiers.meeting_first));
+  evidence.dispatchEvent(new win.MouseEvent('mouseleave'));
+  evidence.dispatchEvent(new win.MouseEvent('mouseenter'));
+  evidence.dispatchEvent(new win.MouseEvent('mouseleave'));
+  await wait(300);
+  assert.equal(doc.getElementById('agentFramePreview').hidden, true);
   assert.equal(doc.querySelectorAll('#agentAnswer a').length, 1);
   assert.equal(doc.getElementById('agentTraceDownload').hidden, false);
   const source = doc.querySelector('#agentAnswer a');
@@ -486,29 +517,6 @@ test('Command+Enter and AI button use saved command; Markdown and previews stay 
   source.focus();
   assert.equal(doc.getElementById('agentFramePreview').hidden, false);
   doc.getElementById('agentClose').click();
-  assert.equal(doc.getElementById('agentFramePreview').hidden, true);
-  assert.equal(doc.getElementById('searchInput').placeholder, 'Search your history…');
-  assert.equal(doc.getElementById('agentOpen').textContent, 'Ask AI');
-  assert.equal(doc.getElementById('agentOpen').parentElement.id, 'searchWrapper');
-  const priorRun = doc.getElementById('agentTraceDownload').href;
-  const withEvidence = `import json,os,urllib.request; connection=json.load(open(os.environ['OPENRELIFE_CONNECTION'])); request=urllib.request.Request(connection['url']+'/api/agent/tools',data=json.dumps({'tool':'find_frames','arguments':{'frame_ids':[${JSON.stringify(manifest.identifiers.meeting_first)}]}}).encode(),headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['OPENRELIFE_RUN_TOKEN']}); json.load(urllib.request.urlopen(request)); print(json.dumps({'answer':${JSON.stringify(answer)}}))`;
-  doc.getElementById('agentCommand').value = `${JSON.stringify(python)} -c ${JSON.stringify(withEvidence)}`;
-  await saveAgentSettings(win, doc);
-  await until(async () => (await api('/api/agent/settings')).command.includes('urllib.request'));
-  doc.getElementById('searchInput').value = 'Synthetic AI button query';
-  doc.getElementById('agentOpen').click();
-  await until(() => doc.getElementById('agentTraceDownload').href !== priorRun && doc.getElementById('agentState').textContent.startsWith('completed'), 20000);
-  assert.equal(doc.getElementById('agentQuestion').value, 'Synthetic AI button query');
-  assert.equal(doc.getElementById('agentPanel').hidden, false);
-  const evidence = doc.querySelector('#agentEvidence a');
-  assert.ok(evidence);
-  evidence.dispatchEvent(new win.MouseEvent('mouseenter'));
-  await until(() => !doc.getElementById('agentFramePreview').hidden);
-  assert.match(doc.querySelector('#agentFramePreview img').src, new RegExp(manifest.identifiers.meeting_first));
-  evidence.dispatchEvent(new win.MouseEvent('mouseleave'));
-  evidence.dispatchEvent(new win.MouseEvent('mouseenter'));
-  evidence.dispatchEvent(new win.MouseEvent('mouseleave'));
-  await wait(300);
   assert.equal(doc.getElementById('agentFramePreview').hidden, true);
   dom.window.close(); connections.delete(dom);
 });
@@ -536,6 +544,12 @@ test('Focused controls keep arrow keys while timeline navigation still works', a
     }
   }
   doc.activeElement.blur();
+  const archive = doc.querySelector('.fullscreen-container');
+  assert.equal(archive.inert, true);
+  doc.body.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+  assert.equal(slider.value, '500', 'Unfocused arrow keys must not move the blurred timeline');
+  doc.getElementById('agentClose').click();
+  assert.equal(archive.inert, false);
   doc.body.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
   assert.equal(slider.value, '501');
   doc.body.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
@@ -576,8 +590,8 @@ test('Ask AI locks the question while running and restores editing on Stop, comp
   question.value = 'Original question'; doc.getElementById('agentStart').click();
   assertEditing(false);
   await until(() => !doc.getElementById('agentCancel').disabled);
+  // Editing the search box cannot overwrite the running session's question.
   doc.getElementById('searchInput').value = 'Another search';
-  doc.getElementById('agentOpen').click();
   assert.equal(question.value, 'Original question');
   doc.getElementById('agentCancel').click();
   assertEditing(true);
@@ -589,7 +603,7 @@ test('Ask AI locks the question while running and restores editing on Stop, comp
   assert.equal(question.value, 'New draft after Stop');
   await command('import time; time.sleep(1); print("Finished")');
   doc.getElementById('agentStart').click(); assertEditing(false);
-  await until(() => doc.getElementById('agentState').textContent.startsWith('completed'));
+  await until(() => doc.getElementById('agentPanel').dataset.state === 'completed');
   assertEditing(true);
   await command('import sys; sys.exit(2)');
   doc.getElementById('agentStart').click(); assertEditing(false);
@@ -599,6 +613,178 @@ test('Ask AI locks the question while running and restores editing on Stop, comp
   doc.getElementById('agentStart').click(); assertEditing(false);
   await until(() => doc.getElementById('agentState').textContent.includes('12000'));
   assertEditing(true);
+  dom.window.close(); connections.delete(dom);
+});
+
+test('Extended launch uses the selected mode and a failed background run opens by ID', async () => {
+  const notices = [];
+  let reopen;
+  const dom = await page({ electronAPI: {
+    hideWindow() {}, onResetUI() {}, onOpenSettings() {},
+    notifyAgentFinished: id => notices.push(id),
+    onOpenAgentRun: callback => { reopen = callback; }
+  } });
+  const doc = dom.window.document;
+  const el = id => doc.getElementById(id);
+  const panel = el('agentPanel');
+  const program = "import sys,time; prompt=sys.stdin.read();time.sleep(.4);sys.exit(19 if 'Extended search.' in prompt else 23)";
+  await api('/api/agent/settings', { preset:'custom', timeout_seconds:20,
+    command: JSON.stringify(python) + ' -c ' + JSON.stringify(program) });
+  assert.equal(el('agentSearchMode'), null);
+  el('agentOpen').click();
+  await until(() => !panel.hidden);
+  const lens = el('agentDeep');
+  assert.equal(lens.getAttribute('aria-pressed'), 'false');
+  lens.click();
+  assert.equal(lens.getAttribute('aria-pressed'), 'true');
+  lens.click();
+  assert.equal(lens.getAttribute('aria-pressed'), 'false');
+  lens.click();
+  el('agentQuestion').value = 'Synthetic unavailable command';
+  el('agentStart').click();
+  assert.equal(lens.disabled, true);
+  assert.equal(lens.getAttribute('aria-pressed'), 'true');
+  assert.ok(el('agentCancel').querySelector('svg rect'));
+  assert.equal(el('agentPrompt'), null);
+  await until(() => !!panel.dataset.runId);
+  const run = panel.dataset.runId;
+  assert.equal(el('searchInput').value, '');
+  el('agentClose').click();
+  await until(() => notices.includes(run));
+  assert.equal(panel.hidden, true);
+  assert.equal((await api('/api/agent/runs/' + run)).exit_code, 19);
+  reopen(run);
+  await until(() => !panel.hidden && panel.dataset.state === 'failed');
+  assert.match(el('agentAnswer').textContent, /code 19/);
+  assert.equal(el('agentExtend').hidden, true);
+  el('agentNew').click();
+  assert.equal(lens.getAttribute('aria-pressed'), 'false');
+  assert.equal(el('agentDetails').hidden, true);
+  lens.click();
+  el('searchInput').value = 'A fresh quick search from the archive';
+  el('agentOpen').click();
+  await until(() => !!panel.dataset.runId && panel.dataset.runId !== run);
+  assert.equal((await api('/api/agent/runs/' + panel.dataset.runId)).mode, 'quick');
+  assert.equal(lens.getAttribute('aria-pressed'), 'false');
+  await until(() => panel.dataset.state === 'failed');
+  assert.match(el('agentAnswer').textContent, /code 23/);
+  assert.deepEqual(notices, [run]);
+  connections.delete(dom); dom.window.close();
+});
+
+test('Sessions queue, notify once in the background and reopen the correct run without replay', async () => {
+  const notices = [], watches = [];
+  let hidden = 0, onOpen, tick;
+  const dom = await page({ electronAPI: {
+    hideWindow: () => { hidden++; },
+    onOpenSettings() {}, onResetUI() {},
+    watchAgentRuns: active => watches.push(active),
+    onAgentTick: callback => { tick = callback; },
+    notifyAgentFinished: id => notices.push(id),
+    onOpenAgentRun: callback => { onOpen = callback; }
+  } });
+  const win = dom.window, doc = win.document;
+  const panel = doc.getElementById('agentPanel'), search = doc.getElementById('searchInput');
+  const get = id => api('/api/agent/runs/' + id);
+  const pill = id => doc.querySelector('#agentSessions [data-run-id="' + id + '"]');
+  async function submit(query, seconds) {
+    const program = 'import json,time,sys;sys.stdin.read();print(json.dumps({"title":"' + query +
+      '"}),flush=True);time.sleep(' + seconds + ');print(json.dumps({"answer":"Result for ' + query + '"}))';
+    await api('/api/agent/settings', { preset: 'custom', command: JSON.stringify(python) + ' -c ' + JSON.stringify(program), timeout_seconds: 45 });
+    search.value = query;
+    search.dispatchEvent(new win.Event('input', { bubbles: true }));
+    search.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, cancelable: true, bubbles: true }));
+    await until(() => search.value === '' && panel.dataset.runId);
+    return panel.dataset.runId;
+  }
+  const first = await submit('Session A', 30);
+  const second = await submit('Session B', 30);
+  const third = await submit('Session C', 0.6);
+  assert.notEqual(first, second);
+  assert.equal((await get(third)).state, 'queued');
+  await until(async () => (await get(first)).title === 'Session A' && (await get(second)).title === 'Session B');
+  await tick();
+  await until(() => pill(first)?.textContent.includes('Session A'));
+  assert.ok(pill(second).textContent.includes('Session B'));
+  assert.ok(pill(third).textContent.includes('Queued'));
+  assert.equal(watches.at(-1), true);
+
+  // The queued job must retain the command chosen when it was accepted.
+  await api('/api/agent/settings', { preset: 'custom', command: '/bin/false', timeout_seconds: 45 });
+  doc.body.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  assert.equal(hidden, 1);
+  assert.equal(panel.hidden, true);
+  assert.equal((await get(third)).state, 'queued');
+  pill(first).click();
+  await until(() => panel.dataset.runId === first && panel.dataset.state === 'running');
+  doc.getElementById('agentCancel').click();
+  await until(async () => (await get(first)).state === 'cancelled');
+  await until(() => notices.includes(third));
+  assert.equal(panel.dataset.runId, first);
+  assert.equal((await get(second)).state, 'running');
+  await tick(); await tick();
+  assert.deepEqual(notices, [third]);
+  const count = (await api('/api/agent/runs')).runs.length;
+  onOpen(third);
+  await until(() => panel.dataset.runId === third && panel.dataset.state === 'completed');
+  assert.match(doc.getElementById('agentAnswer').textContent, /Result for Session C/);
+  assert.equal((await api('/api/agent/runs')).runs.length, count);
+  const details = doc.getElementById('agentDetails');
+  assert.equal(details.hidden, false);
+  assert.equal(details.open, false);
+  details.querySelector('summary').click();
+  assert.equal(details.open, true);
+  const otherClose = pill(second).parentNode.querySelector('.session-dismiss');
+  otherClose.click();
+  assert.equal(pill(second), null);
+  assert.equal((await get(second)).state, 'running');
+  assert.equal(panel.dataset.runId, third);
+  assert.ok(doc.getElementById('agentDismiss').querySelector('svg'));
+  doc.getElementById('agentEdit').click();
+  assert.equal(doc.getElementById('agentQuestion').value, 'Session C');
+  assert.equal(doc.getElementById('agentAnswer').textContent, '');
+  assert.equal((await api('/api/agent/runs')).runs.length, count);
+  pill(third).click();
+  await until(() => panel.dataset.runId === third && panel.dataset.state === 'completed');
+  doc.getElementById('agentDismiss').click();
+  await until(() => panel.hidden && !pill(third));
+  doc.querySelector('#agentSessions .agent-more').click();
+  assert.equal(pill(third), null);
+  assert.ok(pill(first));
+  pill(first).parentNode.querySelector('.session-dismiss').click();
+  await until(() => !pill(first));
+  assert.ok(pill(second));
+  await tick();
+  assert.equal(pill(first), null);
+  const remaining = (await api('/api/agent/runs')).runs;
+  assert.ok(!remaining.some(r => r.run_id === first || r.run_id === third));
+  pill(second).click();
+  await until(() => panel.dataset.runId === second && !doc.getElementById('agentCancel').disabled);
+  doc.getElementById('agentNew').click();
+  assert.equal(doc.getElementById('agentQuestion').value, '');
+  assert.equal((await get(second)).state, 'running');
+  pill(second).click();
+  await until(() => panel.dataset.runId === second && !doc.getElementById('agentCancel').disabled);
+  doc.getElementById('agentCancel').click();
+  await until(() => watches.at(-1) === false);
+  assert.deepEqual(notices, [third]);
+  dom.window.close(); connections.delete(dom);
+});
+
+test('Failed submissions keep search text and accepted submissions preserve a newer draft', async () => {
+  const dom = await page(); const win = dom.window, doc = win.document;
+  const search = doc.getElementById('searchInput');
+  search.value = 'x'.repeat(12001);
+  doc.getElementById('agentOpen').click();
+  await until(() => doc.getElementById('agentState').textContent.includes('12000'));
+  assert.equal(search.value.length, 12001);
+  await api('/api/agent/settings', { preset: 'custom', command: '/bin/echo success', timeout_seconds: 45 });
+  search.value = 'Original search';
+  doc.getElementById('agentOpen').click();
+  search.value = 'Different query';
+  search.dispatchEvent(new win.Event('input', { bubbles: true }));
+  await until(() => doc.getElementById('agentPanel').dataset.state === 'completed');
+  assert.equal(search.value, 'Different query');
   dom.window.close(); connections.delete(dom);
 });
 
@@ -696,6 +882,37 @@ test('App confirmation API deletes only reviewed fixture frames and purges deriv
   assert.equal(remaining.frames[0].frame_id, manifest.identifiers.telegram_docs);
 });
 
+test('Quitting interrupts running and queued commands without leaving processes or replaying them', async () => {
+  const script = 'import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);print(os.getpid(),flush=True);time.sleep(15)';
+  await api('/api/agent/settings', { preset: 'custom', command: `${JSON.stringify(python)} -c ${JSON.stringify(script)}`, timeout_seconds: 30 });
+  const runs = [];
+  for (let i = 0; i < 3; i++) runs.push(await api('/api/agent/runs', { query: 'Quit fixture ' + i }));
+  assert.equal(runs[2].state, 'queued');
+  const pids = [];
+  for (const { run_id } of runs.slice(0, 2)) {
+    await until(async () => {
+      const current = await api('/api/agent/runs/' + run_id);
+      if (!/^\d+$/.test(current.answer.trim())) return false;
+      pids.push(Number(current.answer));
+      return true;
+    });
+  }
+  await stopBackend();
+  try {
+    assert.equal(new Set(pids).size, 2);
+    for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  } finally {
+    await startBackend();
+  }
+  for (const { run_id } of runs) {
+    const restored = await api('/api/agent/runs/' + run_id);
+    assert.equal(restored.state, 'interrupted');
+    assert.equal(restored.restored, true);
+    assert.equal(restored.events.at(-1).state, 'interrupted');
+  }
+  assert.equal((await api('/api/agent/runs/' + runs[2].run_id)).events.some(e => e.type === 'process_started'), false);
+});
+
 test('A real runner proposal restores its request after backend restart and can be discarded without deletion', async () => {
   let dom = await page(); let win = dom.window; let doc = win.document;
   const answer = '**Restored response** with the meeting evidence.';
@@ -705,7 +922,7 @@ test('A real runner proposal restores its request after backend restart and can 
   await until(() => doc.getElementById('agentCommand').value.length > 0);
   const query = 'Select the meeting screenshot for review';
   doc.getElementById('agentQuestion').value = query; doc.getElementById('agentStart').click();
-  await until(() => doc.getElementById('agentState').textContent.startsWith('completed'));
+  await until(() => doc.getElementById('agentPanel').dataset.state === 'completed');
   const proposal = (await api('/api/agent/selections')).selections.find(item => item.origin_query === query);
   assert.ok(proposal && proposal.context_available);
   const imagePath = path.join(root, 'archive/screenshots', manifest.identifiers.meeting_first + '.webp');
@@ -720,7 +937,12 @@ test('A real runner proposal restores its request after backend restart and can 
     return originalFetch(url, options);
   };
   doc.getElementById('agentOpen').click();
-  await until(() => doc.getElementById('agentState').textContent.startsWith('Restored'));
+  await until(() => doc.getElementById('agentPanel').dataset.state === 'completed');
+  assert.equal(doc.getElementById('agentState').textContent, '');
+  assert.equal(doc.querySelector('#agentCurrent .agent-prompt').textContent, query);
+  assert.equal(doc.getElementById('agentDetails').open, false);
+  assert.match(doc.getElementById('agentTotals').textContent, /Quick search .*1 tool call/);
+  assert.equal(doc.getElementById('agentDetails').querySelector('summary').textContent.trim(), 'More details');
   assert.equal(doc.getElementById('agentQuestion').value, query);
   assert.equal(doc.querySelector('#agentAnswer strong').textContent, 'Restored response');
   assert.equal(doc.getElementById('agentQuestion').disabled, false);
@@ -734,5 +956,162 @@ test('A real runner proposal restores its request after backend restart and can 
   const connection = JSON.parse(fs.readFileSync(path.join(root, 'archive/agent-connection.json')));
   const frames = await api('/api/agent/tools', { tool: 'find_frames', arguments: { frame_ids: [manifest.identifiers.meeting_first] } }, { Authorization: 'Bearer ' + connection.read_token });
   assert.equal(frames.total, 1);
+  dom.window.close(); connections.delete(dom);
+});
+
+test('A delayed Deep acknowledgement cannot change a new draft or notify twice', async () => {
+  const notices = [];
+  const dom = await page({ electronAPI: {
+    hideWindow() {}, onResetUI() {}, onOpenSettings() {},
+    notifyAgentFinished: id => notices.push(id)
+  } });
+  const win = dom.window;
+  const el = id => win.document.getElementById(id);
+  const program = "import sys,time; quick='Quick search.' in sys.stdin.read(); print('Initial' if quick else 'Reviewed', flush=True); time.sleep(1.5 if quick else 0)";
+  await api('/api/agent/settings', { preset:'custom', timeout_seconds:20,
+    command: JSON.stringify(python) + ' -c ' + JSON.stringify(program) });
+  el('searchInput').value = 'Check the meeting details';
+  el('agentOpen').click();
+  const panel = el('agentPanel'), lens = el('agentDeep');
+  await until(() => !!panel.dataset.runId);
+  const id = panel.dataset.runId;
+  const route = '/api/agent/runs/' + id;
+  await until(async () => (await api(route)).answer.trim() === 'Initial');
+  let release, requests = 0;
+  const waitForDraft = new Promise(resolve => { release = resolve; });
+  const send = win.fetch;
+  win.fetch = async (url, opts) => {
+    if (url !== route + '/deepen') return send(url, opts);
+    requests++;
+    const response = await send(url, opts);
+    await waitForDraft;
+    return response;
+  };
+  lens.click();
+  lens.click();
+  assert.equal(requests, 1);
+  assert.equal(lens.disabled, true);
+  el('agentNew').click();
+  el('agentQuestion').value = 'Another question';
+  release();
+  await until(() => notices.includes(id));
+  const result = await api(route);
+  assert.equal(result.state, 'completed');
+  assert.equal(result.answer.trim(), 'Reviewed');
+  assert.deepEqual(notices, [id]);
+  assert.equal(panel.dataset.state, 'draft');
+  assert.equal(el('agentQuestion').value, 'Another question');
+  assert.equal(lens.getAttribute('aria-pressed'), 'false');
+  assert.equal(lens.disabled, false);
+  win.close(); connections.delete(dom);
+});
+
+test('Windows offers editable agents, a file picker and client-specific MCP commands', async () => {
+  const dom = await page({ loadPreferences: false });
+  const win = dom.window;
+  const field = id => win.document.getElementById(id);
+  const originalFetch = win.fetch;
+  let agent = { ...await api('/api/agent/settings'), preset: 'codex', command: 'codex' };
+  agent.presets.hermes = 'hermes';
+  agent.available = { codex: true, claude: true, hermes: false };
+  agent.mcp_command = ['C:\\Tools & Apps\\python.exe', '-I', 'C:\\my app\\mcp_server.py'];
+  agent.mcp_cmd_command = '"C:\\Tools & Apps\\python.exe" "-I" "C:\\my app\\mcp_server.py"';
+  agent.mcp_shell_command = 'Start-Process -NoNewWindow -Wait -FilePath ...';
+  win.electronAPI = { ...win.electronAPI, chooseAgentExecutable: async () => 'C:\\Program Files\\Hermes\\hermes.exe' };
+  win.fetch = async (url, options = {}) => {
+    if (String(url) !== '/api/agent/settings') return originalFetch(url, options);
+    if (options.method === 'POST') agent = { ...agent, ...JSON.parse(options.body) };
+    return { ok: true, json: async () => ({ ...agent, runner_reason: null }) };
+  };
+  win.dispatchEvent(new win.CustomEvent('agent-availability', { detail: 'Agent missing' }));
+  await win.openSettings('ai', 'agent');
+  const select = (name, id = 'agentPreset') => {
+    field(id).value = name;
+    field(id).dispatchEvent(new win.Event('change', { bubbles: true }));
+  };
+  assert.deepEqual([...field('agentPreset').options].map(option => option.value), ['codex', 'claude', 'hermes', 'custom']);
+  select('hermes');
+  assert.match(field('settingsAgentAvailability').textContent, /not found.*hermes.exe/);
+  assert.equal(field('agentBrowse').hidden, false);
+  field('agentBrowse').click();
+  await until(() => field('agentCommand').value === '"C:\\Program Files\\Hermes\\hermes.exe"');
+  field('settingsSave').click();
+  await until(() => !field('agentStart').disabled);
+  assert.equal(field('agentRunnerUnavailable'), null);
+  for (const preset of ['codex', 'claude', 'custom']) {
+    select(preset);
+    if (preset === 'custom') {
+      field('agentCommand').value = 'demo.exe {mcp_config}';
+      field('agentCommand').dispatchEvent(new win.Event('input', { bubbles:true }));
+    }
+    field('settingsSave').click();
+    await until(() => agent.preset === preset && !field('settingsFields').disabled);
+    assert.equal(field('agentStart').disabled, false);
+  }
+  assert.deepEqual(JSON.parse(field('agentMcpCommand').textContent).mcpServers.openrelife,
+                   { command: agent.mcp_command[0], args: agent.mcp_command.slice(1) });
+  select('cmd', 'agentMcpFormat');
+  assert.equal(field('agentMcpCommand').textContent, agent.mcp_cmd_command);
+  select('shell', 'agentMcpFormat');
+  assert.equal(field('agentMcpCommand').textContent, agent.mcp_shell_command);
+  win.close();
+});
+
+test('First use retains a missing-command draft and reviews the saved command before sending', async () => {
+  const configure = command => api('/api/agent/settings', { preset:'custom', command, timeout_seconds:30 });
+  await configure('/does-not-exist/fixture');
+  const dom = await page({ firstUse:true, loadPreferences:false });
+  const win = dom.window, el = id => win.document.getElementById(id);
+  const input = el('searchInput'), intro = el('agentIntro'), accept = el('agentIntroAccept');
+  const query = 'Keep this first draft';
+  const submitted = [], request = win.fetch;
+  win.fetch = (url, options) => {
+    if (url === '/api/agent/runs' && options?.method === 'POST') submitted.push(JSON.parse(options.body));
+    return request(url, options);
+  };
+  input.value = query;
+  input.dispatchEvent(new win.KeyboardEvent('keydown', { key:'Enter', metaKey:true, bubbles:true }));
+  await until(() => intro.open);
+  assert.equal(accept.hidden, true);
+  assert.match(el('agentIntroStatus').textContent, /not found/);
+  assert.equal(input.value, query);
+  win.document.dispatchEvent(new win.KeyboardEvent('keydown', { key:',', metaKey:true, bubbles:true }));
+  assert.equal(intro.open, false);
+  await until(() => el('agentCommand').value === '/does-not-exist/fixture');
+  el('agentCommand').value = '/bin/echo approved-fixture';
+  el('agentCommand').dispatchEvent(new win.Event('input', { bubbles:true }));
+  el('settingsSave').click();
+  await until(() => el('settingsStatus').textContent === 'All changes saved');
+  el('settingsClose').click();
+  await until(() => intro.open && !accept.hidden);
+  el('agentIntroClose').click();
+  assert.equal((await api('/api/agent/setup')).reviewed, false);
+  assert.equal(input.value, query);
+  assert.equal(submitted.length, 0);
+  // A stale unavailable-at-launch state must clear once the executable is present.
+  win.dispatchEvent(new win.CustomEvent('agent-availability', { detail:'Previously missing' }));
+  assert.equal(el('agentStart').disabled, true);
+  el('agentOpen').click();
+  await until(() => intro.open);
+  accept.click();
+  await until(() => input.value === '');
+  const approved = await api('/api/agent/setup');
+  assert.equal(approved.reviewed, true);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].query, query);
+  assert.equal(submitted[0].setup_key, approved.key);
+  await until(() => el('agentPanel').dataset.state === 'completed');
+  assert.match(el('agentTotals').textContent, /Custom command/);
+  const reply = el('agentReply');
+  win.dispatchEvent(new win.Event('agent-command-saved'));
+  reply.value = 'First version';
+  reply.dispatchEvent(new win.Event('input'));
+  el('agentReplyForm').requestSubmit();
+  reply.value = 'Newer draft';
+  reply.dispatchEvent(new win.Event('input'));
+  await until(() => !el('agentStart').disabled);
+  await wait(100);
+  assert.equal(submitted.length, 1);
+  assert.equal(reply.value, 'Newer draft');
   dom.window.close(); connections.delete(dom);
 });

@@ -104,9 +104,23 @@
     el('settingsComputeHelp').textContent = modeHelp[el('ocrComputeModeSelect').value] || '';
     if (baseline) {
       const preset = el('agentPreset').value;
+      const windows = !!baseline.agent.presets.hermes;
+      const hermes = preset === 'hermes';
+      const name = { codex:'Codex', claude:'Claude', hermes:'Hermes' }[preset];
+      const input = el('agentCommand');
+      const isDefault = input.value.trim() === baseline.agent.presets[preset];
+      el('agentCommandLabel').textContent = hermes ? 'Hermes executable' : 'Command';
+      el('agentBrowse').hidden = !windows || !window.electronAPI?.chooseAgentExecutable;
+      input.rows = hermes ? 2 : 5;
       el('settingsAgentAvailability').textContent = preset === 'custom'
-        ? 'Custom command: executable lookup happens when the request starts.'
-        : `${preset === 'codex' ? 'Codex' : 'Claude'} CLI ${baseline.agent.available[preset] ? 'found on this device' : 'not found on the app command path'}.`;
+        ? 'Enter a trusted program and its arguments. Use {mcp_config} for the local MCP configuration.'
+        : !isDefault
+        ? (hermes ? 'Choose hermes.exe without additional flags. Configure your model in Hermes.' : 'Review your edited command before running it.')
+        : baseline.agent.available[preset]
+        ? name + ' found on this device.'
+        : windows
+        ? name + ' was not found. Choose ' + preset + '.exe or install ' + name + ' and restart OpenReLife.'
+        : name + ' was not found. Enter the full path to the executable.';
       el('settingsKeyStatus').textContent = el('aiProvider').value !== baseline.ai.provider
         ? 'Enter a key for the new provider.'
         : baseline.ai.api_key ? 'A provider key is saved on this device.' : 'No provider key configured.';
@@ -133,6 +147,9 @@
       if (input.type === 'checkbox') input.checked = baseline.app[input.dataset.appSetting];
       else input.value = baseline.app[input.dataset.appSetting];
     });
+    if (baseline.agent.presets.hermes && !el('agentPreset').querySelector('[value="hermes"]')) {
+      el('agentPreset').add(new Option('Hermes', 'hermes'), el('agentPreset').querySelector('[value="custom"]'));
+    }
     el('agentPreset').value = baseline.agent.preset; el('agentCommand').value = baseline.agent.command;
     el('agentTimeout').value = baseline.agent.timeout_seconds;
     el('aiProvider').value = baseline.ai.provider; el('aiApiKey').value = '';
@@ -197,7 +214,12 @@
       el('ocrEngineSection').hidden = !app.apple_vision_available;
       safety(app);
       el('settingsStoragePath').textContent = app.storage_path;
-      el('agentMcpCommand').textContent = agent.mcp_shell_command;
+      const format = el('agentMcpFormat');
+      const windows = !!agent.presets.hermes;
+      format.options[0].textContent = windows ? 'PowerShell' : 'Terminal';
+      if (windows && !format.querySelector('[value="cmd"]')) format.add(new Option('Command Prompt (cmd.exe)', 'cmd'));
+      format.value = windows ? 'json' : 'shell';
+      renderMcp();
       el('settingsVersion').textContent = `OpenReLife · ${app.version}`;
       const cleanup = app.cleanup || {};
       el('settingsCleanupStatus').textContent = cleanup.state === 'running' ? 'Retention cleanup is running.'
@@ -222,6 +244,7 @@
     clearTimeout(storageTimer);
     el('aiApiKey').value = ''; refresh();
     if (previousFocus?.isConnected && !previousFocus.closest('[hidden]')) previousFocus.focus({ preventScroll:true });
+    window.dispatchEvent(new Event('settings-closed'));
   }
   function invalid(input, message) {
     const pane = input.closest('[data-settings-pane]'), aiPane = input.closest('[data-settings-ai-pane]');
@@ -249,7 +272,16 @@
     try {
       // Save only dirty domains. A later failure keeps the remaining draft and
       // reports partial progress; it never silently retries an uncertain write.
-      if (pending.agent) { baseline.agent = await api('/api/agent/settings',pending.agent); savedAny = true; }
+      if (pending.agent) {
+        baseline.agent = await api('/api/agent/settings',pending.agent);
+        window.dispatchEvent(new Event('agent-command-saved'));
+        savedAny = true;
+        if ('runner_reason' in baseline.agent) {
+          el('agentCommand').value = baseline.agent.command;
+          commandDrafts[baseline.agent.preset] = baseline.agent.command;
+          window.dispatchEvent(new CustomEvent('agent-availability', { detail: baseline.agent.runner_reason }));
+        }
+      }
       if (pending.ai) {
         await api('/api/config',pending.ai); baseline.ai = { provider:pending.ai.provider,api_key:'***' };
         el('aiApiKey').value = ''; savedAny = true;
@@ -280,7 +312,36 @@
       }).catch(cause => error(cause.message));
     }
   });
+  function renderMcp() {
+    const agent = baseline.agent;
+    const type = el('agentMcpFormat').value;
+    const [command, ...args] = agent.mcp_command || [];
+    const json = type === 'json';
+    el('agentMcpCommand').textContent = json
+      ? JSON.stringify({mcpServers:{openrelife:{command, args}}}, null, 2)
+      : type === 'cmd' ? agent.mcp_cmd_command : agent.mcp_shell_command;
+    el('agentMcpHelp').textContent = json
+      ? 'Add this server to the MCP configuration of your client. Keep command and args separate.'
+      : 'Paste into ' + el('agentMcpFormat').selectedOptions[0].textContent + '. The server waits for MCP requests. Press Ctrl+C to stop it.';
+    el('settingsCopyMcp').textContent = json ? 'Copy JSON' : 'Copy command';
+  }
+  el('agentMcpFormat').onchange = renderMcp;
+  el('agentBrowse').onclick = async () => {
+    const preset = el('agentPreset').value;
+    const input = el('agentCommand');
+    try {
+      const file = await window.electronAPI.chooseAgentExecutable();
+      if (!file || preset !== el('agentPreset').value || overlay.hidden) return;
+      const previous = input.value.trim();
+      const suffix = preset === 'hermes' ? '' : previous.replace(/^(?:"[^"]*"|\S+)/, '');
+      input.value = '"' + file + '"' + suffix;
+      input.dispatchEvent(new Event('input', { bubbles:true }));
+      input.focus();
+    } catch { error('Could not open the file picker. Enter the full path instead.'); }
+  };
+  el('agentCommand').addEventListener('input', () => error(''));
   el('agentPreset').addEventListener('change',() => {
+    error('');
     commandDrafts[previousPreset] = el('agentCommand').value;
     previousPreset = el('agentPreset').value;
     el('agentCommand').value = commandDrafts[previousPreset] ?? baseline.agent.presets[previousPreset];
@@ -289,7 +350,7 @@
   form.addEventListener('change',() => { refresh(); status(isDirty() ? 'Unsaved changes' : 'All changes saved'); });
   form.addEventListener('submit',event => { event.preventDefault(); save(); });
   el('settingsCopyMcp').onclick = () => navigator.clipboard.writeText(el('agentMcpCommand').textContent)
-    .then(() => status('MCP command copied')).catch(() => error('Could not copy the command. Select and copy the command above.'));
+    .then(() => status(el('agentMcpFormat').value === 'json' ? 'MCP configuration copied' : 'MCP command copied')).catch(() => error('Could not copy the command. Select and copy the command above.'));
   el('ocrSafetyResume').onclick = async () => {
     if (isDirty()) { error('Save or discard your changes before resuming text recognition.'); return; }
     if (el('ocrComputeModeSelect').value === 'disabled') { error('Choose and save an enabled processing mode before resuming.'); return; }
@@ -302,7 +363,9 @@
     if (event.isComposing) return;
     if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key === ',') {
       event.preventDefault(); event.stopImmediatePropagation();
-      if (!event.repeat) { hidePaletteActions(); open(); }
+      if (event.repeat) return;
+      if (el('agentIntro')?.open) el('agentIntroSettings').click();
+      else { hidePaletteActions(); open(); }
       return;
     }
     if (overlay.hidden || event.isComposing) return;

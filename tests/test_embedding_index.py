@@ -85,6 +85,38 @@ class TestEmbeddingIndex(unittest.TestCase):
         for text, ts, v, app, title in rows:
             insert_entry(text, ts, v, app, title)
 
+    def test_keyword_hits_without_embeddings(self):
+        zero = np.zeros(DIM, dtype=np.float32)
+        insert_entry("Progetto Aurora", 5000, zero, "Notes", "T1")
+        insert_entry("Aurora", 3000, zero, "Browser", "T2")
+        insert_entry("Aurora", 1000, zero, "Notes", "T3")
+        self._warm_index()
+        self.assertEqual(EI.current().n_rows, 0)
+        from openrelife import nlp
+        with patch.object(nlp, 'get_embedding', side_effect=AssertionError("unnecessary model load")):
+            np.testing.assert_array_equal(nlp.get_query_embedding("aurora"), zero)
+        for rank in (_ranked_ids_for_query_dbscan, _ranked_ids_for_query):
+            for vector in (zero, QUERY):
+                self.assertEqual(rank(vector, "aurora", 0.15, 0.12, 0, since=2000, app="Notes"),
+                                 ([_id_of(5000)], 1))
+                self.assertEqual(rank(vector, "aurora", 0.15, 0.12, 0, until=2000),
+                                 ([_id_of(1000)], 1))
+                self.assertEqual(rank(vector, "aur", 0.15, 0.12, 0), ([], 0))
+
+    def test_keyword_and_semantic_results_share_ranking(self):
+        zero = np.zeros(DIM, dtype=np.float32)
+        insert_entry("Progetto Aurora", 5000, zero, "Notes", "T1")
+        insert_entry("Aurora", 4000, emb(0.20), "Notes", "T2")
+        insert_entry("Sunrise", 3000, emb(0.95), "Browser", "T3")
+        self._warm_index()
+        for rank in (_ranked_ids_for_query_dbscan, _ranked_ids_for_query):
+            for vector, times in [(zero, [5000, 4000]), (QUERY, [5000, 4000, 3000])]:
+                self.assertEqual(rank(vector, "aurora", 0.15, 0.12, 0),
+                                 ([_id_of(t) for t in times], len(times)))
+        search = openrelife.database.search_entries_streaming
+        self.assertEqual(search(zero, "aurora")["total"], 2)
+        self.assertEqual(search(QUERY, "aurora", limit=1, offset=2)["results"][0]["timestamp"], 3000)
+
     def test_matrix_matches_dbscan_for_various_queries(self):
         self._seed()
         self._warm_index()

@@ -102,14 +102,13 @@ def query(query_embedding, query_text, min_similarity, relevance_margin,
 
     keyword_strengths: {id: strength>0} for the query's whole-word keyword matches
     (computed by database.fts_keyword_strengths)."""
-    from openrelife.database import _rank_candidates  # local import avoids a cycle
+    from openrelife.database import _keyword_candidates, _rank_candidates
 
     snap = _current
-    if snap is None or snap.n_rows == 0:
-        return [], 0
     qn = float(np.linalg.norm(query_embedding))
-    if qn == 0:
-        return [], 0
+    if snap is None or snap.n_rows == 0 or qn == 0:
+        hits = _keyword_candidates(list(keyword_strengths), keyword_strengths, since, until, app)
+        return _rank_candidates(hits, relevance_margin, dedupe_window_us)
     n = snap.n_rows
     qhat = (np.asarray(query_embedding, dtype=np.float32) / qn)
     sims = snap.mat[:n] @ qhat            # cosine (rows are pre-normalized)
@@ -129,16 +128,19 @@ def query(query_embedding, query_text, min_similarity, relevance_margin,
 
     # Keyword candidate rows (within the filter window). Few — look up by id.
     kw_rows = []
-    if keyword_strengths:
-        for rid in keyword_strengths:
-            r = snap.id_to_row.get(int(rid))
-            if r is not None and r < n and valid[r]:
-                kw_rows.append(r)
+    missing = []
+    for rid in keyword_strengths:
+        r = snap.id_to_row.get(rid)
+        if r is None or r >= n:
+            missing.append(rid)
+        elif valid[r]:
+            kw_rows.append(r)
+    candidates = _keyword_candidates(missing, keyword_strengths, since, until, app)
 
     floor_mask = valid & (sims >= min_similarity)
     has_floor = bool(floor_mask.any())
     if not has_floor and not kw_rows:
-        return [], 0
+        return _rank_candidates(candidates, relevance_margin, dedupe_window_us)
 
     # top_semantic = max similarity among candidates (floor-passing ∪ keyword),
     # exactly as the DB-scan path computes it.
@@ -157,7 +159,6 @@ def query(query_embedding, query_text, min_similarity, relevance_margin,
 
     apps = snap.apps
     titles = snap.titles
-    candidates = []
     for r in kept_rows:
         rid = int(ids[r])
         kw = keyword_strengths.get(rid, 0.0) if keyword_strengths else 0.0

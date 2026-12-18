@@ -32,6 +32,11 @@ jobs:
         shell: powershell
         run: ./ci/windows-server.ps1
       - run: node ci/test.cjs
+      - name: Test agent-generated visuals in jsdom
+        if: runner.os == 'Linux'
+        run: |
+          npm ci --prefix electron-app --ignore-scripts --no-audit --no-fund
+          node --test electron-app/tests/agent-visual.test.cjs
       - name: Run archive and agent DOM tests with the macOS sandbox
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: |

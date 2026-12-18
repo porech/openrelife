@@ -50,6 +50,15 @@ def get_model():
     return _model_cache
 
 
+def get_query_embedding(text: str) -> np.ndarray:
+    """Skip model startup when there are no indexed vectors to compare."""
+    from openrelife import embedding_index
+    snapshot = embedding_index.current()
+    if embedding_index.ready() and snapshot is not None and snapshot.n_rows == 0:
+        return np.zeros(EMBEDDING_DIM, dtype=np.float32)
+    return get_embedding(text)
+
+
 def get_embedding(text: str) -> np.ndarray:
     """
     Generates a sentence embedding for the given text.

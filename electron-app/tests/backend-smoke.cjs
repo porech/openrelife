@@ -48,6 +48,7 @@ async function run() {
   const venv = packaged ? path.join(storage, 'venv') : path.join(project, '.venv');
   const paths = runtimePaths(project, venv);
   const options = backendOptions(venv);
+  options.env.HF_HUB_OFFLINE = '1';
   const token = randomBytes(32).toString('base64url');
   let child;
   try {
@@ -101,16 +102,17 @@ async function run() {
       assert.doesNotMatch(html, /⌘|your Mac|this Mac|data-settings-section="permissions"/);
     }
     if (process.platform === 'win32') {
-      assert.match(html, /id="agentStart" disabled/);
-      assert.match(html, /id="agentRunnerUnavailable"[^>]*>[^<]*MCP/);
-      const blocked = await fetch(base + '/api/agent/runs', {
+      const settings = await (await get('/api/agent/settings', headers)).json();
+      assert.deepEqual(Object.keys(settings.presets).sort(), ['claude', 'codex', 'custom', 'hermes']);
+      assert.equal(html.includes('id="agentStart" disabled'), Boolean(settings.runner_reason));
+      // Never execute the build account's installed CLI in a smoke test.
+      const refused = await fetch(base + '/api/agent/runs', {
         method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: 'Synthetic Windows runner smoke test' }),
+        body: JSON.stringify({ query: 'Synthetic Windows runner smoke test', setup_key: 'unreviewed' }),
         signal: AbortSignal.timeout(10000),
       });
-      assert.equal(blocked.status, 403);
-      assert.match((await blocked.json()).error, /MCP/);
-      console.log('PASS: Windows viewer and API block unqualified local commands');
+      assert.equal(refused.status, settings.runner_reason ? 403 : 400);
+      console.log('PASS: Windows offers all agents and rejects an unreviewed command');
     }
     assert.doesNotMatch(html, /<(?:script|link)\b[^>]*(?:src|href)=["']https?:/i);
     for (const asset of ['bootstrap.min.css', 'bootstrap-icons.min.css', 'fonts/bootstrap-icons.woff2']) {
@@ -123,6 +125,24 @@ async function run() {
     console.log('PASS: isolated backend, authenticated API, viewer, empty archive');
     execFileSync(paths.python, [path.join(__dirname, 'check-mcp.py'), storage],
       { cwd: project, env: options.env, stdio: 'inherit', timeout: 90000 });
+    // A real authenticated search must work even when OCR has no model vectors.
+    // Seed after the empty archive checks and restore it for packaged startup.
+    const fixture = (sql) => execFileSync(paths.python, ['-c',
+      'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute(sys.argv[2]); db.commit(); db.close()',
+      path.join(storage, 'recall.db'), sql], { cwd: project, env: options.env });
+    fixture("INSERT INTO entries(timestamp, app, title, text, embedding) VALUES(123456789, 'Notes', 'Demo', 'Progetto Aurora', zeroblob(1536))");
+    const search = await get('/api/search?q=aurora', headers);
+    assert.equal(search.status, 200);
+    const matches = await search.json();
+    assert.equal(matches.total, 1);
+    assert.equal(matches.results[0].timestamp, 123456789);
+    const alive = await get('/api/recording-status', headers);
+    assert.equal(alive.status, 200);
+    await alive.arrayBuffer();
+    execFileSync(paths.python, [path.join(__dirname, 'check-mcp.py'), storage, '--search-fixture'],
+      { cwd: project, env: options.env, stdio: 'inherit', timeout: 90000 });
+    fixture('DELETE FROM entries WHERE timestamp = 123456789');
+    console.log('PASS: offline keyword search returned the expected frame and backend stayed alive');
     if (packaged && process.argv[3]) {
       const closed = once(child, 'close');
       child.kill();

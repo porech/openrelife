@@ -38,9 +38,14 @@ The first download or repair of an incomplete cache needs a connection.
 
 ## Ask your history
 
-Ask questions about your screenshots using Codex, Claude or a custom command,
+Ask questions about your screenshots with Codex, Claude or a custom command on Windows and macOS, or Hermes on Windows,
 configured in **Settings → AI & agents**. A local MCP server also connects external
-assistants; your chosen command may send retrieved content to its cloud provider.
+assistants. Your chosen command may send retrieved content to its cloud provider.
+
+Press **Cmd+Enter** to start a search. **Esc** hides the viewer while it runs.
+Click the notification or a session bubble to return. The bar starts a
+Quick search. Use **Search deeper** in the panel to check more screenshots. Answers can include
+interactive comparisons and a strip of inspectable sources.
 
 See the [agent integration reference](docs/AGENT_INTEGRATION.md) for setup and technical details.
 
@@ -71,8 +76,10 @@ use **System Settings → Privacy & Security → Open Anyway**.
 
 The ZIP and app are unsigned. Windows may warn about an unknown publisher
 or block execution. Keep system protections enabled. The checksum verifies
-file integrity only. Local agent commands are disabled on Windows. The
-read-only MCP bridge is available to external clients.
+file integrity only. For Ask AI, choose your installed agent in Settings. Use
+[Hermes](docs/AGENT_INTEGRATION.md#hermes-on-windows), Codex, Claude or a
+custom command. Agents can read your files and contact their providers.
+You can also configure an external client via MCP.
 
 Install the [Visual C++ v14 x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe)
 if needed. Windows N/KN editions also need the Media Feature Pack.

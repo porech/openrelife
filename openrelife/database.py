@@ -907,6 +907,24 @@ def get_rows_with_embeddings_by_ids(ids):
     return out
 
 
+def _keyword_candidates(ids, strengths, since, until, app):
+    """Fetch only metadata for FTS hits that have no usable semantic score."""
+    candidates = []
+    if ids:
+        with _connect() as conn:
+            for start in range(0, len(ids), 900):
+                chunk = ids[start:start + 900]
+                placeholders = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"SELECT id, timestamp, app, title FROM entries WHERE id IN ({placeholders})",
+                    chunk)
+                for rid, ts, name, title in rows:
+                    if (since and ts < since) or (until and ts > until) or (app and name != app):
+                        continue
+                    candidates.append((True, strengths[rid], 0.0, ts, rid, name or "", title or ""))
+    return candidates
+
+
 def _ranked_ids_for_query_dbscan(query_embedding, query_text, min_similarity,
                                  relevance_margin, dedupe_window_us,
                                  since=None, until=None, app=None):
@@ -914,7 +932,7 @@ def _ranked_ids_for_query_dbscan(query_embedding, query_text, min_similarity,
     cold-start fallback (used until the in-memory index is warm) AND as the
     regression oracle for the in-memory path."""
     query_norm = np.linalg.norm(query_embedding)
-    if query_norm == 0:
+    if query_norm == 0 and not query_text:
         return [], 0
     query_lower, query_words, word_res, phrase_re = _query_matchers(query_text)
 
@@ -936,13 +954,19 @@ def _ranked_ids_for_query_dbscan(query_embedding, query_text, min_similarity,
             cursor = conn.cursor()
             cursor.execute(sql, params)
             for row in cursor:
-                embedding = np.frombuffer(row["embedding"], dtype=np.float32)
-                emb_norm = np.linalg.norm(embedding)
-                if emb_norm == 0:
-                    continue
-                semantic_score = float(np.dot(query_embedding, embedding) / (query_norm * emb_norm))
                 keyword_strength = _keyword_strength(row["text"], query_lower, word_res, phrase_re)
                 has_keyword = keyword_strength > 0.0
+                blob = row["embedding"]
+                semantic_score = 0.0
+                if query_norm and blob and len(blob) == query_embedding.size * 4:
+                    embedding = np.frombuffer(blob, dtype=np.float32)
+                    emb_norm = np.linalg.norm(embedding)
+                    if emb_norm > 0 and np.isfinite(emb_norm):
+                        semantic_score = float(np.dot(query_embedding, embedding) / (query_norm * emb_norm))
+                    elif not has_keyword:
+                        continue
+                elif not has_keyword:
+                    continue
                 if semantic_score < min_similarity and not has_keyword:
                     continue
                 candidates.append((has_keyword, keyword_strength, semantic_score,
@@ -1009,6 +1033,8 @@ def search_entries_streaming(
     token = _freshness_token()
     key = _cache_key(query_text, min_similarity, relevance_margin, dedupe_window_us,
                      since, until, app)
+    # A model becoming available must not reuse a keyword-only result page.
+    key += (bool(np.any(query_embedding)),)
 
     def _build():
         ids, tot = _ranked_ids_for_query(query_embedding, query_text, min_similarity,

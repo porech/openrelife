@@ -13,6 +13,7 @@ fs.mkdirSync(output,{recursive:true});
 app.setPath('userData',path.join(output,'electron-profile'));
 app.disableHardwareAcceleration();
 ipcMain.handle('is-accessibility-trusted',()=>true);
+ipcMain.handle('watch-agent-runs',()=>false);
 const report={native_electron:true,offscreen_renderer:false,personal_capture_paused:false,checks:[],errors:[]};
 let backend,win,log,finishing=false;
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -87,7 +88,12 @@ app.whenReady().then(async()=>{
   await evaluate('window.dispatchEvent(new Event("focus"))');
   await until(()=>evaluate('document.getElementById("ocrNotice").hidden'));
   report.checks.push({ocr_notice_opens_capture:true,ocr_notice_persists_until_recovered:true});
-  await click('#agentOpen');await until(()=>evaluate('!document.getElementById("agentPanel").hidden'));
+  await evaluate(`fetch('/api/agent/settings', { method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({preset:'custom',command:'/bin/echo',timeout_seconds:300}) }).then(r => r.ok)`);
+  await click('#agentOpen');
+  await until(()=>evaluate('document.getElementById("agentIntro").open'));
+  await click('#agentIntroAccept');
+  await until(()=>evaluate('!document.getElementById("agentPanel").hidden'));
   await click('#agentQuestion');await win.webContents.insertText('Keep this question');
   await click('#agentConfigure');await until(()=>evaluate('!document.getElementById("settingsFields").disabled'));
   if(await evaluate('document.getElementById("settingsError").hidden')!==true)throw new Error('Preferences failed to load');
@@ -168,5 +174,6 @@ app.whenReady().then(async()=>{
   const stacked=await evaluate('({columns:getComputedStyle(document.querySelector(".preferences-agent-grid")).gridTemplateColumns,footer:document.querySelector(".preferences-footer").getBoundingClientRect().bottom,height:innerHeight})');
   if(stacked.columns.trim().split(/\s+/).length!==1||stacked.footer>stacked.height)throw new Error('Narrow settings layout did not reflow');
   report.checks.push({narrow_window:stacked});
+  if(report.errors.length)throw new Error(report.errors.join('\n'));
   await finish();
 }).catch(finish);

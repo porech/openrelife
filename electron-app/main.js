@@ -1,4 +1,4 @@
-const { app, BrowserWindow, globalShortcut, screen, Tray, Menu, nativeImage, Notification, dialog, systemPreferences, desktopCapturer, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, globalShortcut, screen, Tray, Menu, nativeImage, clipboard, Notification, dialog, systemPreferences, desktopCapturer, shell, ipcMain } = require('electron');
 const path = require('path');
 const { spawn } = require('child_process');
 const { runtimePaths, backendOptions, checkWindowsCaptureRuntime } = require('./runtime');
@@ -39,6 +39,177 @@ let viewerRevision = 0;
 let viewerSync = Promise.resolve(false);
 let presentationRevision = 0;
 let hideTimer = null;
+
+// The renderer owns session state. Keep its status check responsive when Chromium
+// throttles timers in a hidden window, without disabling throttling for the viewer.
+let agentTick = null;
+let pendingAgentRun = null;
+const agentNotifications = new Map();
+
+function ownedViewer(event) {
+  return !!mainWindow && event.sender === mainWindow.webContents &&
+    event.senderFrame === mainWindow.webContents.mainFrame &&
+    event.sender.getURL() === `${openRecallUrl}/`;
+}
+
+ipcMain.handle('choose-agent-executable', async event => {
+  if (process.platform !== 'win32' || !ownedViewer(event) || !mainWindow.isVisible() || !mainWindow.isFocused()) return null;
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Choose agent executable', properties: ['openFile'],
+    filters: [{ name: 'Windows executable', extensions: ['exe'] }],
+  });
+  return result.canceled || !ownedViewer(event) ? null : result.filePaths[0];
+});
+
+// The command can propose an export, but only the foreground app can commit
+// one. Never accept a path, URL, free-form clipboard payload or a file name.
+let exporting = false;
+ipcMain.handle('agent-export', async (event, request) => {
+  const ready = () => ownedViewer(event) && mainWindow.isVisible() && mainWindow.isFocused();
+  if (exporting || !ready() || !request) return 'unavailable';
+  const { action, target, runId, frameId, proposal, png } = request;
+  if (!['copy', 'save'].includes(action) || !['answer', 'text', 'screenshot', 'visual'].includes(target) ||
+      typeof runId !== 'string' || !/^[a-f0-9]{32}$/.test(runId)) return 'unavailable';
+  exporting = true;
+  try {
+    async function read(route) {
+      const response = await backendFetch(openRecallUrl + route, {
+        signal: AbortSignal.timeout(15000), redirect: 'error', cache: 'no-store'
+      });
+      if (!response.ok) throw new Error('Unavailable');
+      return response;
+    }
+    const current = async () => {
+      const run = await (await read('/api/agent/runs/' + runId)).json();
+      if (run.run_id !== runId || run.external || run.state !== 'completed') throw new Error('Unavailable');
+      return run;
+    };
+    const run = await current();
+    const item = Number.isInteger(proposal) && proposal >= 0 && proposal < 4 ? run.exports?.[proposal] : null;
+    if (proposal !== undefined && (!item || item.target !== target || item.action !== action ||
+        item.frame_id !== frameId)) return 'unavailable';
+    let data, ext;
+    if (target === 'answer' || target === 'text') {
+      data = target === 'answer' ? run.answer : item?.text;
+      ext = target === 'answer' ? 'md' : 'txt';
+      if (typeof data !== 'string' || !data || data.length > 100000) return 'unavailable';
+    } else {
+      ext = 'png';
+      if (target === 'screenshot') {
+        if (typeof frameId !== 'string' || !/^\d{10,16}$/.test(frameId) ||
+            !run.evidence_frame_ids?.includes(frameId)) return 'unavailable';
+        const image = await read('/api/frames/' + frameId + '/image?format=png');
+        if (image.headers.get('content-type') !== 'image/png') return 'unavailable';
+        data = Buffer.from(await image.arrayBuffer());
+        // The user can remove a conversation while a large screenshot loads.
+        if (action === 'copy' && !(await current()).evidence_frame_ids?.includes(frameId)) return 'unavailable';
+      } else {
+        if (!run.visual || !(png instanceof Uint8Array) || png.byteLength > 40 * 1024 * 1024) return 'unavailable';
+        data = Buffer.from(png);
+      }
+      if (data.length < 24 || data.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' ||
+          data.readUInt32BE(16) * data.readUInt32BE(20) > 40000000) return 'unavailable';
+    }
+    if (!ready()) return 'unavailable';
+    if (action === 'copy') {
+      if (ext === 'png') {
+        const image = nativeImage.createFromBuffer(data);
+        if (image.isEmpty()) return 'unavailable';
+        clipboard.writeImage(image);
+      } else clipboard.writeText(data);
+      return 'copied';
+    }
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: 'Save ' + target,
+      defaultPath: path.join(app.getPath('downloads'),
+        'OpenReLife-' + target + '-' + (target === 'screenshot' ? frameId : runId.slice(0, 8)) + '.' + ext),
+      filters: [{name: {png:'PNG image', md:'Markdown', txt:'Plain text'}[ext], extensions:[ext]}]
+    });
+    if (result.canceled || !result.filePath) return 'cancelled';
+    if (!ownedViewer(event) || path.extname(result.filePath).toLowerCase() !== '.' + ext) return 'unavailable';
+    // The conversation may have been removed while the native sheet was open.
+    await current();
+    await fs.promises.writeFile(result.filePath, data, {mode:0o600, flag:
+      fs.constants.O_CREAT | fs.constants.O_WRONLY | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW});
+    return 'saved';
+  } catch {
+    return 'unavailable';
+  } finally { exporting = false; }
+});
+
+function stopAgentTicks() {
+  clearInterval(agentTick);
+  agentTick = null;
+}
+
+ipcMain.handle('watch-agent-runs', (event, watch) => {
+  if (!ownedViewer(event) || typeof watch !== 'boolean') return false;
+  if (!watch) stopAgentTicks();
+  else if (!agentTick) {
+    agentTick = setInterval(() => {
+      if (!mainWindow || mainWindow.webContents.getURL() !== `${openRecallUrl}/`) {
+        stopAgentTicks();
+      } else if (!mainWindow.isVisible() || !mainWindow.isFocused()) {
+        mainWindow.webContents.send('agent-tick');
+      }
+    }, 2000);
+  }
+  return true;
+});
+
+function presentAgentRun() {
+  if (!pendingAgentRun || !windowShouldBeVisible || !mainWindow?.isVisible() ||
+      mainWindow.webContents.isLoadingMainFrame() ||
+      mainWindow.webContents.getURL() !== `${openRecallUrl}/`) return;
+  mainWindow.webContents.send('open-agent-run', pendingAgentRun);
+  pendingAgentRun = null;
+}
+
+async function openAgentRun(runId) {
+  pendingAgentRun = runId;
+  if (!mainWindow?.isVisible() || !windowShouldBeVisible) {
+    await showWindow();
+  } else {
+    mainWindow.focus();
+  }
+  presentAgentRun();
+}
+
+ipcMain.handle('notify-agent-finished', async (event, runId) => {
+  if (!ownedViewer(event) || typeof runId !== 'string' || !/^[a-f0-9]{32}$/.test(runId) ||
+      agentNotifications.has(runId) || !Notification.isSupported()) return false;
+  try {
+    const response = await backendFetch(`${openRecallUrl}/api/agent/runs/${runId}`, {
+      signal: AbortSignal.timeout(5000), redirect: 'error'
+    });
+    if (!response.ok) return false;
+    const run = await response.json();
+    if (run.run_id !== runId || run.external || !['completed', 'timed_out', 'failed'].includes(run.state) ||
+        agentNotifications.has(runId) || app.isQuitting) return false;
+
+    // The lock screen must never show the title, query, answer or screenshot.
+    const notification = new Notification({
+      title: 'OpenReLife',
+      body: run.state === 'completed' ? 'AI search complete. Click to open the result.'
+        : 'AI search could not finish. Click to review the session.'
+    });
+    notification.once('click', () => openAgentRun(runId));
+    notification.once('failed', () => agentNotifications.delete(runId));
+    notification.show();
+    agentNotifications.set(runId, notification);
+    // Bound the native references and deduplicate late polling callbacks.
+    if (agentNotifications.size > 64) {
+      const oldest = agentNotifications.keys().next().value;
+      agentNotifications.get(oldest).close();
+      agentNotifications.delete(oldest);
+    }
+    return true;
+  } catch {
+    // OS notification permission, backend availability and deleted sessions
+    // must not prevent continuing in the in-app inbox.
+    return false;
+  }
+});
 
 // Keep this outside the versioned bundle and independent of the backend port.
 ipcMain.handle('claim-search-introduction', (event) => {
@@ -274,7 +445,10 @@ function createWindow() {
       }
     });
   }
+
+  mainWindow.webContents.on('did-finish-load', presentAgentRun);
   mainWindow.on('closed', () => {
+    stopAgentTicks();
     mainWindow = null;
     isHiding = false;
   });
@@ -350,6 +524,7 @@ async function showWindow() {
     window.show();
     window.focus();
     resetPresentedViewer();
+    presentAgentRun();
   }
 }
 
@@ -362,6 +537,7 @@ async function openPreferences() {
 }
 
 function hideWindow() {
+  pendingAgentRun = null;
   if (isHiding) return;
   isHiding = true;
   windowShouldBeVisible = false;
@@ -817,6 +993,8 @@ app.whenReady().then(async () => {
   // This helps prevent the app from losing focus when dock hides
   if (process.platform === 'darwin') app.dock.hide();
 
+  // Resolve the selected archive before the first loading-window probe.
+  updateServerConfig();
   // Create hidden window immediately (loads splash + starts backend polling)
   createWindow();
 
@@ -914,14 +1092,29 @@ app.on('window-all-closed', () => {
 
 app.on('will-quit', () => {
   // Unregister all shortcuts
+  stopAgentTicks();
   globalShortcut.unregisterAll();
   stopBackend();
 });
 
 // Prevent app from quitting
+let drainingAgents = false;
+let agentsStopped = false;
 app.on('before-quit', (event) => {
   // Cover native/Apple-event quit paths as well as our custom menu command.
   app.isQuitting = true;
+  if (process.platform !== 'win32' || agentsStopped || !backendReady || !pythonProcess) return;
+  // Give the worker time to revoke tokens and remove per-request profiles
+  // before the Windows process-tree shutdown in will-quit.
+  event.preventDefault();
+  if (drainingAgents) return;
+  drainingAgents = true;
+  backendFetch(openRecallUrl + '/api/agent/shutdown', {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000)
+  }).then(response => response.body?.cancel()).catch(() => {}).finally(() => {
+    agentsStopped = true;
+    app.quit();
+  });
 });
 
 function createMenu() {

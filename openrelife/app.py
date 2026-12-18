@@ -11,7 +11,7 @@ from PIL import Image
 
 from openrelife.config import appdata_folder, screenshots_path, args
 from openrelife.database import create_db, get_timestamps, update_ai_ocr, delete_entries, get_entry_by_timestamp, get_entries_light, get_entries_metadata, get_new_timestamps, search_entries_streaming, build_snippet, DEFAULT_MIN_SIMILARITY
-from openrelife.nlp import get_embedding
+from openrelife.nlp import get_query_embedding
 from openrelife.screenshot import (
     record_screenshots_thread,
     ocr_worker_thread,
@@ -51,6 +51,12 @@ storage_usage = ScreenshotStorageUsage(screenshots_path)
 from openrelife import database as _database
 _database._delete_observers.append(agent_service.invalidate)
 _database._delete_observers.append(storage_usage.invalidate)
+
+
+@app.after_request
+def restrict_clipboard(response):
+    response.headers['Permissions-Policy'] = 'clipboard-read=()'
+    return response
 
 
 def _save_settings_atomically(settings_path, settings):
@@ -503,7 +509,7 @@ def timeline_v2():
     .search-input {
       width: min(490px, calc(100vw - 40px)); padding: 12px 45px 12px 20px; border-radius: 24px;
       border: 1px solid rgba(255,255,255,0.15); background: rgba(20,20,20,0.75);
-      backdrop-filter: blur(30px); color: #fff; font-size: 15px; transition: all 0.2s;
+      backdrop-filter: blur(30px); color: #fff; font-size: 15px; transition: border-color .2s, background-color .2s, box-shadow .2s;
     }
     .search-input:focus {
       outline: none; border-color: rgba(0,123,255,0.5);
@@ -536,18 +542,23 @@ def timeline_v2():
       100% { --orl-angle: 360deg; opacity: 0; }
     }
     
-    /* Search results */
+    /* Both popovers follow the input, including when the Text button shifts it. */
+    .search-container:has(.search-results.show, .palette-actions.show) { z-index: 1500; }
+    .palette-actions, .search-results {
+      position: absolute; top: calc(100% + 10px); left: 50%; transform: translateX(-50%);
+    }
     .search-results {
-      position: fixed; top: 80px; right: 20px; 
       width: min(850px, calc(100vw - 40px)); max-height: calc(100vh - 120px);
       background: rgba(30,30,30,0.98); backdrop-filter: blur(40px); border-radius: 16px;
       border: 1px solid rgba(255,255,255,0.1); box-shadow: 0 20px 60px rgba(0,0,0,0.6);
       padding: 20px; overflow-y: auto; display: none; z-index: 999;
     }
     .search-results.show { display: block; }
+    .search-results:not(:has(.results-grid > :nth-child(4))) { width: 100%; }
+    .results-grid > .result-card:only-child { justify-self: center; width: min(100%, 300px); }
     .results-grid {
       display: grid; 
-      grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); 
+      grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
       gap: 16px;
     }
     .result-card {
@@ -945,29 +956,27 @@ def timeline_v2():
 
     /* Action cluster (top-right) */
     .action-cluster {
-      position: fixed; top: 24px; right: 24px; z-index: 1000;
+      position: fixed; top: 26px; right: 24px; z-index: 1000;
       display: flex; align-items: center; gap: 8px;
     }
     .action-btn {
-      display: flex; align-items: center; justify-content: center; gap: 7px; height: 40px; padding: 0 16px;
-      border-radius: 20px; border: 1px solid rgba(255,255,255,0.16);
-      background: rgba(20,20,20,0.78); backdrop-filter: blur(30px);
-      color: #fff; font-size: 13px; font-weight: 500; line-height: 1; cursor: pointer;
-      transition: all 0.15s; font-family: inherit;
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      height: 38px; padding: 0 14px 0 12px; border-radius: 13px; border: 1px solid #ffffff29;
+      background: #17171fee; backdrop-filter: blur(24px);
+      box-shadow: inset 0 1px #ffffff06, 0 3px 10px #0002;
+      color: #f3f2fa; font: 550 13px -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+      cursor: pointer; transition: background-color .16s, border-color .16s;
     }
-    .action-btn i { font-size: 13px; line-height: 1; }
-    .action-btn:hover { background: rgba(40,40,40,0.92); border-color: rgba(255,255,255,0.28); }
-    .action-btn.ai {
-      padding: 0 16px; border: none; font-weight: 600;
-      background: linear-gradient(180deg, #2b86ff, #0d6efd);
-      box-shadow: 0 4px 16px rgba(13,110,253,0.45);
-    }
-    .action-btn.ai:hover { filter: brightness(1.08); }
+    .action-btn svg { width: 19px; height: 19px; color: #c5bafa; }
+    .action-btn:is(:hover, :focus-visible) { background: #393250; border-color: #c8baff77; color: white; }
+    .action-btn:is(:hover, :focus-visible) svg { color: #e1d9ff; }
+    .action-btn:focus-visible { outline: 2px solid #c5bafa; outline-offset: 3px; }
+    .action-btn:active { background: #51476b; }
+    @media (prefers-reduced-motion: reduce) { .action-btn { transition: none; } }
 
     /* Command palette actions (under the search bar) */
     .palette-actions {
-      position: fixed; top: 74px; left: 50%; transform: translateX(-50%);
-      width: 480px; max-width: 74vw; z-index: 1400;
+      width: 100%; z-index: 1400;
       background: rgba(28,28,30,0.98); backdrop-filter: blur(40px);
       border: 1px solid rgba(255,255,255,0.12); border-radius: 16px;
       box-shadow: 0 24px 70px rgba(0,0,0,0.7); padding: 8px;
@@ -1126,7 +1135,8 @@ def timeline_v2():
         left: -90vw;
       }
       .sidebar.open { left: 0; }
-      
+
+      .action-cluster { top: 23px; }
       .search-input {
         width: calc(100vw - 80px);
         font-size: 14px;
@@ -1134,15 +1144,12 @@ def timeline_v2():
       }
       
       .search-results {
-        top: 70px;
-        left: 10px;
-        right: 10px;
-        width: auto;
+        width: 100%;
         padding: 12px;
       }
       
       .results-grid {
-        grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
         gap: 12px;
       }
       
@@ -1242,10 +1249,34 @@ def timeline_v2():
       <input type="text" class="search-input" id="searchInput" placeholder="Search your history…"
              role="combobox" aria-expanded="false" aria-controls="resultsGrid"
              aria-autocomplete="list" autocomplete="off">
-      <i class="bi bi-search search-icon" id="searchIcon"></i>
-      <i class="bi bi-x-circle-fill clear-icon" id="searchClear" style="display: none;"></i>
+      <svg class="search-icon" id="searchIcon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6">
+        <circle cx="6.5" cy="6.5" r="5"/><path d="M10 10l5 5"/>
+      </svg>
+      <button type="button" class="clear-icon" id="searchClear" aria-label="Clear search" style="display:none">
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="8" cy="8" r="8" fill="currentColor"/><path d="M5 5l6 6M5 11l6-6" stroke="#262633" stroke-width="1.6"/>
+        </svg>
+      </button>
       <button type="button" id="agentOpen" class="search-agent-button" title="Ask AI (Command+Enter)" aria-label="Ask AI about your history (Command+Enter)">Ask AI</button>
     </div>
+    <!-- Command palette: global actions (shown under the search bar on focus / Cmd-K) -->
+    <div class="palette-actions" id="paletteActions">
+      <div class="palette-section-label">Actions</div>
+      <button type="button" class="palette-action" id="agentPaletteAsk" onmousedown="event.preventDefault()">
+        <i class="bi bi-stars" aria-hidden="true"></i><span>Ask AI</span><kbd class="agent-shortcut">{{ shortcut }}Enter</kbd>
+      </button>
+      <button type="button" class="palette-action" id="settingsPaletteAction" aria-keyshortcuts="Meta+, Control+," onmousedown="event.preventDefault()" onclick="paletteAction('settings')">
+        <i class="bi bi-gear" aria-hidden="true"></i><span>Settings</span><kbd class="agent-shortcut">{{ shortcut }},</kbd>
+      </button>
+      <div class="palette-action muted" onmousedown="event.preventDefault()" onclick="paletteAction('hide')">
+        <i class="bi bi-window-dash"></i><span>Hide window</span>
+      </div>
+      <div class="palette-action muted danger" onmousedown="event.preventDefault()" onclick="paletteAction('quit')">
+        <i class="bi bi-power"></i><span>Quit OpenReLife</span>
+      </div>
+    </div>
+    <div class="search-results" id="searchResults"></div>
+    <div id="searchLive" class="visually-hidden" aria-live="polite"></div>
   </div>
 
   <div id="perm-chips"></div>
@@ -1270,32 +1301,19 @@ def timeline_v2():
   <div class="fullscreen-container">
     <!-- Action cluster (top-right) -->
     <div class="action-cluster">
-      <button class="action-btn" onclick="openTextDialog(false)" title="Show this screen's text"><i class="bi bi-body-text"></i><span>Text</span></button>
+      <button type="button" class="action-btn" onclick="openTextDialog(false)" title="Show this screen's text"
+              aria-label="Text" aria-haspopup="dialog" aria-controls="textDialog">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3"/>
+          <path d="M7.8 9V7.5h8.4V9M12 7.5v9M10 16.5h4"/>
+        </svg>
+        <span>Text</span>
+      </button>
     </div>
 
     {% include 'text_dialog.html' %}
 
-    <!-- Command palette: global actions (shown under the search bar on focus / Cmd-K) -->
-    <div class="palette-actions" id="paletteActions">
-      <div class="palette-section-label">Actions</div>
-      <button type="button" class="palette-action" id="agentPaletteAsk" onmousedown="event.preventDefault()">
-        <i class="bi bi-stars" aria-hidden="true"></i><span>Ask AI</span><kbd class="agent-shortcut">{{ shortcut }}Enter</kbd>
-      </button>
-      <button type="button" class="palette-action" id="settingsPaletteAction" aria-keyshortcuts="Meta+, Control+," onmousedown="event.preventDefault()" onclick="paletteAction('settings')">
-        <i class="bi bi-gear" aria-hidden="true"></i><span>Settings</span><kbd class="agent-shortcut">{{ shortcut }},</kbd>
-      </button>
-      <div class="palette-action muted" onmousedown="event.preventDefault()" onclick="paletteAction('hide')">
-        <i class="bi bi-window-dash"></i><span>Hide window</span>
-      </div>
-      <div class="palette-action muted danger" onmousedown="event.preventDefault()" onclick="paletteAction('quit')">
-        <i class="bi bi-power"></i><span>Quit OpenReLife</span>
-      </div>
-    </div>
-
-    <!-- Search results -->
-    <div class="search-results" id="searchResults"></div>
-    <div id="searchLive" class="visually-hidden" aria-live="polite"></div>
-    
     <!-- Screenshot area -->
     <div class="screenshot-area" id="screenshotArea">
       <div class="screenshot-wrapper">
@@ -1367,16 +1385,90 @@ def timeline_v2():
   {% include 'settings.html' %}
 
   <link rel="stylesheet" href="/assets/agents.css">
-  <aside id="agentPanel" class="agent-panel" hidden>
-    <div class="agent-header"><strong>Ask your history</strong><button type="button" id="agentClose" class="agent-icon-button" aria-label="Close agent panel" title="Close agent panel"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>
-    <button type="button" id="agentConfigure" class="agent-configure">Configure AI &amp; agents <i class="bi bi-arrow-up-right" aria-hidden="true"></i></button>
-    {% if runner_reason %}<p id="agentRunnerUnavailable" role="note">{{ runner_reason }}</p>{% endif %}
-    <label for="agentQuestion">Question</label>
-    <div id="agentQuestionField" class="agent-question-field" aria-busy="false"><textarea id="agentQuestion" rows="4" placeholder="Find a meeting I attended last week"></textarea></div>
-    <div class="agent-actions"><button id="agentStart"{% if runner_reason %} disabled aria-describedby="agentRunnerUnavailable"{% endif %}>Ask</button><button id="agentCancel" hidden>Stop</button><span id="agentState" role="status"></span></div>
-    <div id="agentAnswer" class="agent-answer" aria-live="polite"></div>
-    <div id="agentEvidence"></div><div id="agentSelections"></div>
-    <details><summary>Execution trace</summary><pre id="agentTrace"></pre><a id="agentTraceDownload" hidden>Download trace</a></details>
+  <link rel="stylesheet" href="/assets/agent-visual.css">
+  <div id="agentBackdrop" aria-hidden="true" hidden></div>
+  <nav id="agentSessions" aria-label="AI search sessions" hidden></nav>
+  <dialog id="agentIntro" aria-labelledby="agentIntroTitle" aria-describedby="agentDisclosure agentIntroStatus">
+    <button id="agentIntroClose" type="button" aria-label="Close" autofocus><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <h2 id="agentIntroTitle">Ask AI</h2>
+    <p id="agentIntroStatus" role="status"></p>
+    <p id="agentDisclosure">Your agent may send your question, earlier replies, app activity, screen text and screenshots to its model provider.</p>
+    <p id="agentIntroTrust" hidden>Only run an agent you trust. It can read files accessible to your Windows account and contact its provider.</p>
+    <details><summary>What stays on this device?</summary>
+      <p>OpenReLife saves chat history and diagnostic traces locally. They can include questions, answers and tool results. Older records are pruned after 30 days or earlier for space. Removing a chat leaves its trace.</p>
+      <p>Archive deletion requires your confirmation. Use More details under an answer to see the archive data returned to your agent.</p>
+    </details>
+    <footer><button type="button" id="agentIntroSettings">Change agent</button>
+      <button type="button" id="agentIntroAccept" hidden>Continue</button></footer>
+  </dialog>
+  <aside tabindex="-1" id="agentPanel" class="agent-panel" aria-labelledby="agentHeading" data-state="draft" hidden>
+    <div class="agent-header">
+      <strong id="agentHeading">Ask your history</strong>
+      <div class="agent-header-actions">
+        <button type="button" class="agent-icon-button" id="agentNew" hidden title="New search" aria-label="New search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+        <button type="button" class="agent-icon-button" id="agentEdit" hidden title="Edit question" aria-label="Edit question"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 5l5 5M4 20l5-1 12-12a2 2 0 0 0 0-3l-1-1a2 2 0 0 0-3 0L5 15z"/></svg></button>
+        <button type="button" class="agent-icon-button" id="agentDismiss" hidden title="Remove conversation" aria-label="Remove conversation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/></svg></button>
+        <button type="button" id="agentConfigure" class="agent-icon-button" aria-label="Configure AI and agents" title="Configure AI and agents">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 5h4m4 0h4M2 11h7m3 0h2"/><circle cx="8" cy="5" r="2"/><circle cx="10.5" cy="11" r="2"/></svg>
+        </button>
+        <button type="button" id="agentClose" class="agent-icon-button" aria-label="Close agent panel" title="Close agent panel">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="agent-thread-shell">
+      <nav id="agentTurns" aria-label="Conversation history" hidden></nav>
+      <div id="agentTurnPreview" role="tooltip" hidden><strong></strong><span></span></div>
+      <div id="agentStream" role="region" aria-label="Conversation">
+        <article class="agent-turn" id="agentCurrent">
+          <div class="agent-prompt" hidden></div>
+          {% if runner_reason %}<p id="agentRunnerUnavailable" role="note">{{ runner_reason }}</p>{% endif %}
+          <div id="agentQuestionField" class="agent-question-field" aria-busy="false">
+            <textarea id="agentQuestion" rows="2" aria-label="Question" placeholder="Ask about your screen history…"></textarea>
+            <div class="agent-compose-actions">
+              <button type="button" id="agentDeep" aria-pressed="false" title="Check more screenshots and nearby moments"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6M7 10h6m-3-3v6"/></svg>Deep search</button>
+              <button type="button" id="agentLeave" hidden title="Hide OpenReLife and keep searching">Run in background <kbd>esc</kbd></button>
+              <button type="button" id="agentStart"{% if runner_reason %} disabled aria-describedby="agentRunnerUnavailable"{% endif %} aria-label="Start search" title="Start search ({{ shortcut }}Enter)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+              <button type="button" id="agentCancel" aria-label="Stop search" title="Stop search" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/></svg></button>
+            </div>
+          </div>
+          <div id="agentState" data-part="agentState" role="status"></div>
+          <section id="agentVisual" data-part="agentVisual" aria-label="Visual answer"></section>
+          <div id="agentAnswer" data-part="agentAnswer" class="agent-answer" aria-live="polite"></div>
+          <div id="agentEstimate" class="agent-estimate" hidden>Time estimates cover foreground apps only.</div>
+          <div id="agentActions" class="agent-answer-actions" role="group" aria-label="Answer actions" hidden>
+            <div id="agentExports" data-part="agentExports"></div>
+            <button type="button" id="agentRespond" class="agent-respond" title="Reply to this answer" aria-label="Reply to this answer">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l-6 6 6 6M3 11h10a8 8 0 0 1 8 8"/></svg><span>Reply</span>
+            </button>
+            <button type="button" id="agentExtend" data-part="agentExtend" hidden aria-label="Search deeper" title="Check more screenshots for this same question">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6M7 10h6m-3-3v6"/></svg><span>Search deeper</span>
+            </button>
+            <div id="agentView" class="agent-visual-tools"></div>
+          </div>
+          <div id="agentExportSuggestions" data-part="agentExportSuggestions"></div>
+          <div id="agentEvidence" data-part="agentEvidence"></div>
+          <details id="agentDetails" data-part="agentDetails" hidden>
+            <summary><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>More details</summary>
+            <div id="agentTotals" data-part="agentTotals"></div>
+            <div id="agentCoverage" data-part="agentCoverage" hidden>
+              <span id="agentCoverageText" title="Counts describe the evidence returned to this session. Missing captures and incomplete OCR can hide other matches."></span>
+            </div>
+            <pre id="agentTrace"></pre><a id="agentTraceDownload" data-part="agentTraceDownload" hidden>Download trace</a>
+          </details>
+        </article>
+        <div id="agentSelections"></div>
+      </div>
+    </div>
+    <div class="agent-reply-dock">
+      <button id="agentReplyTarget" type="button" title="Cancel reply to earlier answer" hidden></button>
+      <form id="agentReplyForm" hidden>
+        <textarea id="agentReply" rows="1" maxlength="12000" aria-label="Follow-up message" placeholder="Ask a follow-up or refine this answer…"></textarea>
+        <button type="submit" id="agentSendReply" title="Send reply (Enter)" aria-label="Send reply" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
+        </button>
+      </form>
+    </div>
   </aside>
   <section id="agentDeletePreview" class="agent-delete-preview" hidden>
     <strong>Deletion preview — selected frames only</strong><span id="agentDeleteSummary"></span>
@@ -1385,7 +1477,16 @@ def timeline_v2():
   </section>
   <script src="/assets/vendor/marked.js" defer></script>
   <script src="/assets/vendor/purify.min.js" defer></script>
+  <script src="/assets/agent-document.js" defer></script>
+  <script src="/assets/agent-visual-image.js" defer></script>
+  <script src="/assets/agent-export.js" defer></script>
+  <script src="/assets/agent-gestures.js" defer></script>
+  <script src="/assets/agent-visual.js" defer></script>
+  <script src="/assets/agent-thread.js" defer></script>
+  <script src="/assets/agent-setup.js" defer></script>
   <script src="/assets/agents.js" defer></script>
+  <link rel="stylesheet" href="/assets/agent-mode.css">
+  <script src="/assets/agent-mode.js" defer></script>
 
   <!-- Toast container -->
   <div class="toast-container" id="toastContainer"></div>
@@ -1800,7 +1901,8 @@ def timeline_v2():
     // Trackpad scrubbing
     let accDelta = 0, isScrolling = false, scrollTimeout = null;
     document.addEventListener('wheel', e => {
-      if (Math.abs(e.deltaX) > 0) e.preventDefault();
+      // Keep native scrolling in the foreground panel, including wide code and tables.
+      if (e.deltaX && !e.target.closest?.('#agentPanel, .agent-inspector')) e.preventDefault();
     }, {passive: false, capture: true});
     
     // Global Key Handler
@@ -1867,6 +1969,8 @@ def timeline_v2():
     });
     
     screenshotArea.addEventListener('wheel', e => {
+      if (!document.getElementById('agentPanel').hidden || isTextDialogOpen() ||
+          document.querySelector('dialog[open], #settingsModalOverlay.show')) return;
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 0) {
         e.preventDefault();
         e.stopPropagation();
@@ -1922,7 +2026,8 @@ def timeline_v2():
     
     // Arrow keys
     document.addEventListener('keydown', e => {
-      if (document.getElementById('settingsModalOverlay').classList.contains('show') || isTextDialogOpen()) return;
+      if (!document.getElementById('agentPanel').hidden ||
+          document.getElementById('settingsModalOverlay').classList.contains('show') || isTextDialogOpen()) return;
       if (e.defaultPrevented || e.isComposing || e.target?.closest?.('input, textarea, select, [contenteditable], [role="textbox"]')) return;
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
@@ -2831,7 +2936,7 @@ def api_search():
     until = _int_arg("until")
     app_filter = request.args.get("app") or None
 
-    query_embedding = get_embedding(q)
+    query_embedding = get_query_embedding(q)
     result = search_entries_streaming(
         query_embedding, query_text=q,
         limit=limit, offset=offset,
@@ -3455,7 +3560,7 @@ def search():
 {% endblock %}
 """)
     
-    query_embedding = get_embedding(q)
+    query_embedding = get_query_embedding(q)
     search_results = search_entries_streaming(query_embedding, query_text=q, limit=50)
 
     # Enrich results with words_coords for the classic search view
@@ -3658,20 +3763,32 @@ def app_assets(filename):
     return send_from_directory(os.path.join(os.path.dirname(__file__), 'static'), filename)
 
 
-@app.route('/api/frames/<int:timestamp>/thumbnail')
-def frame_thumbnail(timestamp):
+@app.route('/api/frames/<int:timestamp>/image', defaults={'full': True})
+@app.route('/api/frames/<int:timestamp>/thumbnail', defaults={'full': False})
+def frame_thumbnail(timestamp, full=False):
     path = os.path.join(screenshots_path, f'{timestamp}.webp')
     if not get_entry_by_timestamp(timestamp) or not os.path.isfile(path):
         return jsonify(error='Screenshot unavailable'), 404
     try:
-        with Image.open(path) as image:
-            image.thumbnail((480, 300))
-            buffer = io.BytesIO()
-            image.convert('RGB').save(buffer, format='JPEG', quality=75)
+        if full and request.args.get('format') == 'png':
+            with Image.open(path) as image:
+                if image.width * image.height > 40_000_000:
+                    return jsonify(error='Screenshot too large to export'), 413
+                buffer = io.BytesIO()
+                image.convert('RGB').save(buffer, format='PNG', compress_level=2)
+            buffer.seek(0)
+            response = send_file(buffer, mimetype='image/png')
+        elif full:
+            response = send_file(path, mimetype='image/webp')
+        else:
+            with Image.open(path) as image:
+                image.thumbnail((480, 300))
+                buffer = io.BytesIO()
+                image.convert('RGB').save(buffer, format='JPEG', quality=75)
+            buffer.seek(0)
+            response = send_file(buffer, mimetype='image/jpeg')
     except (FileNotFoundError, OSError):
         return jsonify(error='Screenshot unavailable'), 404
-    buffer.seek(0)
-    response = send_file(buffer, mimetype='image/jpeg')
     response.headers['Cache-Control'] = 'private, no-store'
     response.headers['X-Content-Type-Options'] = 'nosniff'
     return response
@@ -4193,6 +4310,17 @@ if __name__ == "__main__":
     # slower DB-bound endpoints (/api/sync, /api/entry/<ts>) during OCR bursts.
     from waitress import create_server
     server = create_server(app, sockets=[listener], threads=16)
-    # Electron waits for this child to bind before sending its private token.
-    print("OPENRELIFE_READY", flush=True)
-    server.run()
+    import signal
+
+    def stop_server(signum, frame):
+        # Waitress can take five seconds to drain unrelated requests. Stop the
+        # independent command groups before it starts waiting for those threads.
+        agent_service.shutdown()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop_server)
+    try:
+        print("OPENRELIFE_READY", flush=True)
+        server.run()
+    finally:
+        agent_service.shutdown()

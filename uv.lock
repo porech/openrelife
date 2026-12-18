@@ -1094,7 +1094,7 @@ wheels = [
 
 [[package]]
 name = "openrelife"
-version = "1.1.23"
+version = "1.1.24"
 source = { editable = "." }
 dependencies = [
     { name = "flask" },
@@ -1126,7 +1126,9 @@ macos = [
 ]
 windows = [
     { name = "psutil" },
+    { name = "python-dotenv" },
     { name = "pywin32" },
+    { name = "pyyaml" },
 ]
 
 [package.dev-dependencies]
@@ -1150,7 +1152,9 @@ requires-dist = [
     { name = "pyobjc-framework-quartz", marker = "sys_platform == 'darwin'", specifier = "==10.3" },
     { name = "pyobjc-framework-vision", marker = "sys_platform == 'darwin'", specifier = "==10.3" },
     { name = "python-doctr", url = "https://github.com/koenvaneijk/doctr/archive/af711bc04eb8876a7189923fb51ec44481ee18cd.zip" },
+    { name = "python-dotenv", marker = "extra == 'windows'", specifier = ">=1" },
     { name = "pywin32", marker = "extra == 'windows'" },
+    { name = "pyyaml", marker = "extra == 'windows'", specifier = ">=6" },
     { name = "rapidfuzz", specifier = "==3.9.3" },
     { name = "requests", specifier = ">=2.31.0" },
     { name = "sentence-transformers", specifier = "==3.0.0" },

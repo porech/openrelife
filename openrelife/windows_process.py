@@ -49,6 +49,8 @@ def _attributes(stack, sid, job, handles):
         0x2000D: w.HANDLE(int(job)),             # JOB_LIST
         0x20002: (w.HANDLE * len(handles))(*handles),  # HANDLE_LIST
     }
+    if sid is None:
+        del attributes[0x20009]
     size = c.c_size_t()
     kernel.InitializeProcThreadAttributeList(None, len(attributes), 0, c.byref(size))
     buf = c.create_string_buffer(size.value)
@@ -69,18 +71,29 @@ def _pipe(stack, child, mode):
 
 
 class WindowsProcess:
-    """Own one isolated CLI tree and a trusted, app-side stdio MCP server."""
+    """Own an isolated CLI job and its scoped MCP transport."""
 
-    def __init__(self, command, workspace, server):
+    def __init__(self, command, workspace, server, *, hermes=False, environment=None):
         if Path(command[0]).suffix.lower() != '.exe':
             raise ValueError('The isolated Windows runner requires a native .exe')
+        # Only the AppContainer test fixture uses inherited pipes. Installed
+        # agents start their own scoped MCP server inside the low-integrity job.
+        installed = hermes or environment is not None
+        self.isolation = 'LowIntegrity' if installed else 'AppContainer'
         self._lock = threading.Lock()
+        self._secrets = ()
         with ExitStack() as lifetime, ExitStack() as child:
             name = 'OpenReLife.' + uuid.uuid4().hex
-            sid = w.LPVOID()
-            userenv.CreateAppContainerProfile(name, name, name, None, 0, c.byref(sid))
-            lifetime.callback(userenv.DeleteAppContainerProfile, name)
-            child.callback(c.windll.advapi32.FreeSid, sid)
+            sid = None
+            if installed:
+                from openrelife.windows_hermes import restricted_token, launch
+                token = restricted_token(workspace)
+                child.callback(token.Close)
+            else:
+                sid = w.LPVOID()
+                userenv.CreateAppContainerProfile(name, name, name, None, 0, c.byref(sid))
+                lifetime.callback(userenv.DeleteAppContainerProfile, name)
+                child.callback(c.windll.advapi32.FreeSid, sid)
             self._job = win32job.CreateJobObject(None, name)
             lifetime.callback(self._job.Close)
             kind = win32job.JobObjectExtendedLimitInformation
@@ -90,28 +103,37 @@ class WindowsProcess:
             )
             win32job.SetInformationJobObject(self._job, kind, info)
 
-            # The bridge is trusted code. Only its stdio endpoints cross the
-            # boundary, never the control token, connection file or host env.
             system = Path(win32api.GetSystemDirectory())
             env = {'SystemRoot': str(system.parent), 'WINDIR': str(system.parent), 'PATH': str(system)}
-            # Windows rewrites these for the AppContainer profile at launch.
             for key in ('APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'USERPROFILE'):
                 env[key] = os.environ[key]
-            bridge = subprocess.Popen([server['command'], *server['args']], stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                      env=env | server['env'], cwd=workspace,
-                                      creationflags=subprocess.CREATE_NO_WINDOW)
-            lifetime.callback(_stop_bridge, bridge)
-            child.callback(bridge.stdin.close)
-            child.callback(bridge.stdout.close)
             self.stdin, stdin = _pipe(lifetime, child, 'w')
             self.stdout, stdout = _pipe(lifetime, child, 'r')
             self.stderr, stderr = _pipe(lifetime, child, 'r')
-            reader = msvcrt.get_osfhandle(bridge.stdout.fileno())
-            writer = msvcrt.get_osfhandle(bridge.stdin.fileno())
-            handles = [stdin, stdout, stderr, reader, writer]
-            env.update(OPENRELIFE_MCP_READ_HANDLE=str(reader), OPENRELIFE_MCP_WRITE_HANDLE=str(writer),
-                       OPENRELIFE_RUN_ID=server['env']['OPENRELIFE_RUN_ID'])
+            handles = [stdin, stdout, stderr]
+            self.bridge_pid = None
+            if installed:
+                if hermes:
+                    command = launch(command, workspace, server, env)
+                else:
+                    env.update(environment)
+                self._secrets = tuple(value for key, value in env.items()
+                                      if key.endswith(('_API_KEY', '_TOKEN')) and value)
+            else:
+                # The AppContainer receives only the two bridge handles.
+                bridge = subprocess.Popen([server['command'], *server['args']], stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                          env=env | server['env'], cwd=workspace,
+                                          creationflags=subprocess.CREATE_NO_WINDOW)
+                lifetime.callback(_stop_bridge, bridge)
+                child.callback(bridge.stdin.close)
+                child.callback(bridge.stdout.close)
+                self.bridge_pid = bridge.pid
+                reader = msvcrt.get_osfhandle(bridge.stdout.fileno())
+                writer = msvcrt.get_osfhandle(bridge.stdin.fileno())
+                handles.extend([reader, writer])
+                env.update(OPENRELIFE_MCP_READ_HANDLE=str(reader), OPENRELIFE_MCP_WRITE_HANDLE=str(writer),
+                           OPENRELIFE_RUN_ID=server['env']['OPENRELIFE_RUN_ID'])
             block = c.create_unicode_buffer(''.join(f'{k}={env[k]}\0' for k in sorted(env, key=str.upper)) + '\0')
             buf, _keep_alive = _attributes(child, sid, self._job, handles)
             startup = _StartupInfoEx(cb=c.sizeof(_StartupInfoEx), flags=subprocess.STARTF_USESTDHANDLES,
@@ -121,27 +143,39 @@ class WindowsProcess:
             args = c.create_unicode_buffer(subprocess.list2cmdline(command))
             for handle in handles:
                 os.set_handle_inheritable(handle, True)
-            _check(kernel.CreateProcessW(command[0], args, None, None, True, flags,
-                                         block, str(workspace), c.byref(startup), c.byref(pi)))
+            create = (c.WinDLL('advapi32', use_last_error=True).CreateProcessAsUserW if installed
+                      else kernel.CreateProcessW)
+            prefix = (w.HANDLE(int(token)),) if installed else ()
+            _check(create(*prefix, command[0], args, None, None, True, flags,
+                          block, str(workspace), c.byref(startup), c.byref(pi)))
             win32api.CloseHandle(pi.thread)
             self.pid = pi.pid
             self._process = pi.process
             lifetime.callback(win32api.CloseHandle, self._process)
             lifetime.callback(self.stop_tree)
+            self._exit_code = None
             self._monitor = threading.Thread(target=self._reap, daemon=True)
             self._monitor.start()
-            self.bridge_pid = bridge.pid
             self._lifetime = lifetime.pop_all()
+
+    def redact_provider(self, text):
+        for value in self._secrets:
+            text = text.replace(value, '<provider-key>')
+        return text
 
     def _reap(self):
         # Descendants may keep stdout open after the leader exits. Waiting
         # only for EOF would let those processes outlive a completed run.
         win32event.WaitForSingleObject(self._process, win32event.INFINITE)
+        self._exit_code = win32process.GetExitCodeProcess(self._process)
         self.stop_tree()
+
+    def poll(self):
+        return self._exit_code
 
     def wait(self):
         self._monitor.join()
-        return win32process.GetExitCodeProcess(self._process)
+        return self._exit_code
 
     def stop_tree(self):
         with self._lock:
@@ -154,6 +188,7 @@ class WindowsProcess:
             self.stop_tree()
             self._monitor.join()
         finally:
+            self._secrets = ()
             self._lifetime.close()
 
 

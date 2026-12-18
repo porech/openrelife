@@ -15,6 +15,7 @@ import shutil
 import shlex
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -27,11 +28,43 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 
+def meeting_fixture(name, font):
+    """Render distinct synthetic controls so the visual check can distinguish lobby from call."""
+    image = Image.new('RGB', (1100, 720), '#141725')
+    draw = ImageDraw.Draw(image)
+
+    def label(x, y, text, size, color='#f4f4ff'):
+        face = font.font_variant(size=size) if hasattr(font, 'font_variant') else font
+        draw.text((x, y), text, anchor='mm', font=face, fill=color)
+
+    def participant(x, y, initial, color, caption):
+        draw.rounded_rectangle((x - 250, y - 205, x + 250, y + 205), radius=28, fill='#24293d')
+        draw.ellipse((x - 93, y - 93, x + 93, y + 93), fill=color)
+        label(x, y, initial, 78)
+        label(x, y + 154, caption, 28)
+
+    waiting = name == 'before_meeting'
+    label(550, 76, 'Project Lantern' if waiting else 'Project Lantern weekly review', 38)
+    if waiting:
+        participant(290, 360, 'A', '#7756c1', 'Camera off')
+        label(814, 310, 'Ready to join?', 46)
+        draw.rounded_rectangle((695, 370, 935, 451), radius=40, fill='#b9acff')
+        label(815, 410, 'Join now', 32, '#191735')
+    else:
+        participant(290, 360, 'A', '#7756c1', 'Alice')
+        participant(810, 360, 'B', '#217971', 'Bob')
+        label(332, 642, 'Microphone      Camera      Present', 28)
+        draw.rounded_rectangle((700, 602, 945, 682), radius=40, fill='#b03250')
+        label(823, 642, 'Leave call', 31)
+    return image
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--providers', nargs='*', choices=['codex', 'claude'], default=[])
     parser.add_argument('--output', type=Path)
     parser.add_argument('--prepare-only', action='store_true', help='Create synthetic data without starting the backend')
+    parser.add_argument('--activity', action='store_true', help='Add a timed sample for the synthetic usage chart')
     options = parser.parse_args()
     project = Path(__file__).resolve().parents[2]
     output = (options.output or project / 'logs' / ('agent-integration-' + datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S'))).resolve()
@@ -60,12 +93,23 @@ def main():
         ('document_ai', now - timedelta(hours=2, seconds=1), 'Notes', 'Document with AI text', 'Local meeting text\nA second local line.'),
         ('document_empty', now - timedelta(hours=2, seconds=2), 'Notes', 'Empty text fixture', ''),
     ]
+    if options.activity:
+        base = datetime(2026, 3, 19, 10, tzinfo=timezone.utc)
+        for app, first, last in [('Code', 0, 90), ('Notes', 100, 160), ('Safari', 240, 270)]:
+            for second in range(first, last + 1, 10):
+                entries.append((f'activity_{second}', base + timedelta(seconds=second), app,
+                                app + ' workspace', f'{app} synthetic sample {second}'))
     identifiers = {}
     font_path = '/System/Library/Fonts/Supplemental/Arial.ttf'
     font = ImageFont.truetype(font_path, 22) if Path(font_path).exists() else ImageFont.load_default()
+    # Zero vectors are skipped even for exact keyword matches in the desktop search.
+    sample_embedding = struct.pack('f', 1.0) + bytes(383 * 4)
     for name, date, app, title, text in entries:
         stamp = int(date.timestamp() * 1e6); identifiers[name] = str(stamp)
-        conn.execute('INSERT INTO entries(app,title,text,timestamp,embedding) VALUES(?,?,?,?,?)', (app, title, text, stamp, bytes(384 * 4)))
+        conn.execute('INSERT INTO entries(app,title,text,timestamp,embedding) VALUES(?,?,?,?,?)', (app, title, text, stamp, sample_embedding))
+        if name in ('before_meeting', 'meeting_first'):
+            meeting_fixture(name, font).save(images / f'{stamp}.webp', quality=90)
+            continue
         image = Image.new('RGB', (1100, 720), '#1d2530'); draw = ImageDraw.Draw(image)
         draw.text((30, 22), title, font=font, fill='white')
         if name.startswith('telegram_') and name != 'telegram_docs':
@@ -83,6 +127,11 @@ def main():
         stamp = int((now - timedelta(minutes=20 + index * 80)).timestamp() * 1e6)
         conn.execute('INSERT INTO entries(app,title,text,timestamp,embedding) VALUES(?,?,?,?,?)',
             ('Notes', f'Inventory entry {index}', 'Routine inventory sample', stamp, bytes(384 * 4)))
+        if index == 64:
+            # The first 50 metadata rows omit OCR coordinates. Use an on-demand frame.
+            identifiers['ocr_marker'] = str(stamp)
+            words = [{'text': 'Routine inventory sample', 'x1': .04, 'x2': .18, 'y1': .075, 'y2': .10}]
+            conn.execute('UPDATE entries SET words_coords=? WHERE timestamp=?', (json.dumps(words), stamp))
         (images / f'{stamp}.webp').write_bytes(encoded.getvalue())
     conn.commit(); conn.close()
     conn = sqlite3.connect(archive / 'recall.db')
@@ -170,6 +219,7 @@ def main():
         probe = output / 'sandbox_probe.py'
         probe.write_text('''import os,sys,json,urllib.request,urllib.error
 root=sys.argv[1]; url=sys.argv[2]; external=sys.argv[3]; checks={}
+assert sys.prefix == sys.argv[4], 'Configured virtual environment was lost'
 for name,operation in [('read_db',lambda:open(root+'/recall.db','rb').read(1)),('write_db',lambda:open(root+'/recall.db','ab').write(b'x')),('write_image',lambda:open(root+'/screenshots/forbidden.webp','w').write('x')),('write_external_image',lambda:open(external+'/forbidden.webp','w').write('x'))]:
  try:operation();checks[name]='ALLOWED'
  except PermissionError:checks[name]='blocked'
@@ -179,7 +229,7 @@ except urllib.error.HTTPError as error:checks['http_delete']=error.code
 assert all(checks[key]=='blocked' for key in ('read_db','write_db','write_image','write_external_image')) and checks['http_delete']==403,checks
 print(json.dumps({'answer':json.dumps(checks)}))
 ''')
-        api('/api/agent/settings', {'preset': 'custom', 'command': shlex.join([sys.executable, str(probe), str(archive), f'http://127.0.0.1:{port}', str(external_images)]), 'timeout_seconds': 30})
+        api('/api/agent/settings', {'preset': 'custom', 'command': shlex.join([sys.executable, str(probe), str(archive), f'http://127.0.0.1:{port}', str(external_images), sys.prefix]), 'timeout_seconds': 30})
         probe_run = wait_run(api('/api/agent/runs', {'query': 'Synthetic archive access probe'})['run_id'])
         report['sandbox_probe'] = probe_run
         assert probe_run['state'] == 'completed', probe_run

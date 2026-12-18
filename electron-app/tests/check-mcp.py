@@ -21,8 +21,16 @@ async def check():
             tools = {item.name for item in (await client.list_tools()).tools}
             assert 'archive_status' in tools and not any(name.startswith('delete') for name in tools)
             result = await client.call_tool('archive_status', {})
-            assert not result.isError and result.structuredContent['frames'] == 0
-            print('PASS: MCP stdio initialized and read the empty archive')
+            assert not result.isError
+            if sys.argv[2:] == ['--search-fixture']:
+                assert result.structuredContent['frames'] == 1
+                match = await client.call_tool('semantic_search', {'query': 'aurora', 'app': 'Notes'})
+                assert not match.isError
+                assert [row['timestamp'] for row in match.structuredContent['frames']] == [123456789]
+                print('PASS: MCP search found the same offline keyword match as the viewer')
+            else:
+                assert result.structuredContent['frames'] == 0
+                print('PASS: MCP stdio initialized and read the empty archive')
 
 
 if __name__ == '__main__':
